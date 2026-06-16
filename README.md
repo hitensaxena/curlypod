@@ -1,166 +1,163 @@
-# curlypod 🎧
+# curlypod
 
-A fast terminal podcast player. Discover shows by topic (AI, Design, Psychology,
-Philosophy, Spirituality, …), save the ones you like, and listen right inside the
-terminal — with play/pause, seek, chapters, variable speed, a play queue, offline
-downloads, and **resume-where-you-left-off** for every episode.
+A fast, keyboard-driven **terminal podcast player** — discover shows, build a library, queue
+and download episodes, and listen with resume, chapters, bookmarks, and a sleep timer, all
+without leaving the terminal.
 
-Built with Rust + [ratatui](https://ratatui.rs). Audio is driven by
-[`mpv`](https://mpv.io) over its JSON IPC socket, so streaming, seeking, and
-chapter navigation are rock solid.
+Built with **Rust** + [ratatui](https://ratatui.rs), with playback driven by **mpv** over its
+JSON IPC socket. Single static binary, no runtime.
 
-## Features
+---
 
-- **New Episodes inbox** — the default landing view: the latest episodes across
-  every show you follow, merged newest-first. New-since-you-last-looked episodes
-  are marked `●` and the tab shows a count badge. Refreshes in the background on
-  launch (throttle-aware) and on demand with `R`.
-- **OPML import/export** — bring your subscriptions in from any other podcast app
-  (`i`) and back them up (`e`).
-- **Discover** — one-key topic browsing (Trending, AI, Design, Psychology,
-  Philosophy, Spirituality, Technology, Science, Health, Business, History) plus
-  free-text search across the whole Podcast Index.
-- **Library** — save/subscribe to shows; they persist across sessions.
-- **Playlists** — create named collections, add episodes (`P`), and play through
-  them with auto-advance from one episode to the next.
-- **Player** — play / pause, seek ±15/30s, previous / next **chapter**, variable
-  speed (0.5–3×), mute.
-- **Sleep timer** — 15/30/45/60 min or "end of episode" (`t`); remaining time
-  shows in the player bar and pauses you when it runs out.
-- **Chapter jump menu** — `g` opens a list of all chapters; Enter seeks there.
-- **Bookmarks** — mark the current moment (`b`) and jump back to any of them
-  later (`B`); persisted across sessions.
-- **Per-show speed memory** — your speed for each show is remembered and
-  re-applied automatically next time.
-- **Volume boost** (`v`, up to 200%) and **skip-silence** (`z`, mpv filter).
-- **Filters** — `f` cycles a list between All / Unplayed / Downloaded.
-- **Reorder** — `J`/`K` move the selected item down/up in the Queue or a playlist.
-- **History** — `H` shows recently played; Enter resumes any of them.
-- **In-app setup** — `A` enters your Podcast Index key/secret (no file editing);
-  search goes live immediately.
-- **Mouse** — scroll wheel moves the selection.
-- **Auto-download favorites** — mark a show with `D`; its new episodes download
-  automatically on inbox refresh (capped at 5/refresh).
-- **CurlyOS memory** — finishing an episode (or pressing `o`) pipes a listening
-  note into [curlyos-core](http://localhost:8643) via `POST /api/ingest`. Set
-  `curlyos_url` in config to point elsewhere, or `"off"` to disable.
-- **Year in Review / stats** — `Y` opens a listening dashboard: total time,
-  episodes finished, current streak, and your top shows as bars.
-- **Themes** — `T` cycles color themes (Coral, Nord, Gruvbox, Solarized, Mono);
-  your choice is remembered.
-- **Settings screen** — `C` opens an in-app config for theme, default volume,
-  skip-silence, CurlyOS, and your API key — no file editing needed.
-- **Resume last playback** — every episode remembers its position; press `r` to
-  jump back into the last thing you were listening to.
-- **Queue** — line up episodes; auto-advances to the next when one ends.
-- **Downloads manager** — download episodes for offline (`d`), browse them in the
-  Downloads view, and delete to reclaim space (`x`). Downloaded episodes play
-  from disk automatically.
-- **Artwork** — podcast/episode cover art renders right in the details pane using
-  your terminal's image protocol (Kitty graphics on Ghostty/Kitty, iTerm2, or
-  Sixel — with a Unicode half-block fallback everywhere else).
-- **Played/unplayed tracking** — finished episodes are marked; toggle with `x`.
+## Highlights
 
-## Requirements
+- **Discover → subscribe → listen, end to end.** Browse 11 curated topics or free-text search
+  the [Podcast Index](https://podcastindex.org), subscribe to a library, and play instantly.
+- **Rock-solid playback via mpv.** Play/pause, seek, variable speed (remembered *per show*),
+  volume boost, mute, skip-silence, and chapter navigation — all over mpv's IPC socket, so the
+  audio engine is battle-tested and the TUI stays responsive.
+- **Never lose your place.** Per-episode resume, a one-key "resume last", played/unplayed
+  tracking, bookmarks you can jump back to, and a recently-played history.
+- **A "New Episodes" inbox.** Aggregates the latest across everything you subscribe to, with an
+  unread badge and optional **auto-download** for favorite shows.
+- **Offline & organized.** Download for offline play, build playlists, queue with auto-advance,
+  reorder on the fly, and filter by All / Unplayed / Downloaded.
+- **Cover art in the terminal.** Kitty / Sixel / iTerm2 graphics where supported, with a tasteful
+  Unicode half-block fallback everywhere else.
+- **OPML in and out.** Import your subscriptions from any podcast app, export them anytime.
+- **Listening stats.** A "Year in Review" with total time, episodes finished, current streak, and
+  your top shows.
+- **5 themes, JSON state.** Coral / Nord / Gruvbox / Solarized / Mono; everything persists as plain
+  JSON you can read and back up.
+- **Optional memory integration.** One key sends a listening note to a local
+  [curlyos-core](https://github.com/hitensaxena) instance — off by default, fully optional.
 
-- **mpv** — `brew install mpv` (macOS) or your distro's package manager.
-- **A free Podcast Index API key** — register at
-  <https://api.podcastindex.org/signup> (takes ~1 minute). You'll get a *key* and
-  a *secret*.
+---
+
+## Install
+
+Requires a Rust toolchain ([rustup](https://rustup.rs)) and **[mpv](https://mpv.io)** on your `PATH`.
+
+```bash
+git clone https://github.com/hitensaxena/curlypod
+cd curlypod
+cargo install --path .     # installs `curlypod` into ~/.cargo/bin
+```
+
+Or just build it:
+
+```bash
+cargo build --release      # ./target/release/curlypod
+```
 
 ## Setup
 
-Provide your Podcast Index credentials either way:
+Discovery uses the free **Podcast Index** API. Grab a key + secret at
+[api.podcastindex.org/signup](https://api.podcastindex.org/signup), then provide them either way:
 
-**Option A — config file** (`~/.config/curlypod/config.json` on Linux,
-`~/Library/Application Support/curlypod/config.json` on macOS):
-
-```json
-{
-  "pi_key": "YOUR_KEY",
-  "pi_secret": "YOUR_SECRET",
-  "curlyos_url": "http://localhost:8643"
-}
+```bash
+# Environment (overrides the config file)
+export CURLYPOD_PI_KEY=your_key
+export CURLYPOD_PI_SECRET=your_secret
 ```
 
-(`curlyos_url` is optional — it enables piping listening history into
-curlyos-core memory; set it to `"off"` to disable. You can also set the keys
-in-app with `A`.)
+…or press **`A`** in-app to enter them once — they're saved to
+`~/.config/curlypod/config.json`. (Your Library, Queue, and Downloads work without a key; only
+search/discovery needs one.)
 
-**Option B — environment variables:**
+## Usage
 
-```sh
-export CURLYPOD_PI_KEY=YOUR_KEY
-export CURLYPOD_PI_SECRET=YOUR_SECRET
+```bash
+curlypod                   # launch the player
 ```
 
-Without a key the app still runs — your Library, Queue, downloads, and playback
-all work — but Discover/search need the key.
+It talks to **mpv** over a Unix socket it spawns automatically. No other configuration needed.
 
-## Run
+---
 
-```sh
-cargo run --release
-# or install it on your PATH:
-cargo install --path .
-curlypod
-```
+## Views
+
+Switch with number keys `1`–`6`.
+
+| # | View | What it is |
+|---|------|-----------|
+| 1 | **New** | New-Episodes inbox — newest-first across all subscriptions, unread `●` markers, badge count, optional auto-download |
+| 2 | **Discover** | 11 curated topics (Trending, AI, Design, Psychology, Philosophy, Spirituality, Technology, Science, Health, Business, History) + free-text search |
+| 3 | **Library** | Your subscribed shows; OPML import/export lives here |
+| 4 | **Playlists** | Named collections you build and reorder |
+| 5 | **Queue** | Up-next line with auto-advance; reorderable |
+| 6 | **Downloads** | Offline episodes |
+
+A persistent **player bar** shows now-playing, a progress bar, speed, volume, and any active
+sleep timer; the right pane shows episode details and cover art.
+
+---
 
 ## Keys
 
-| Key | Action |
-|-----|--------|
-| `1`–`6` | New · Discover · Library · Playlists · Queue · Downloads |
-| `Tab` | cycle Discover topics (or views elsewhere) |
-| `R` | refresh New episodes |
-| `i` / `e` | import / export OPML (Library view) |
-| `/` | search podcasts |
-| `↑ ↓` / `j k` | move selection |
-| `Enter` | open podcast/playlist · play episode |
-| `Esc` | back from a drill-down |
-| `s` | save / unsubscribe a podcast |
-| `a` | add episode to queue |
-| `P` | add episode to a playlist (picker / create new) |
-| `c` | create a playlist (Playlists view) |
-| `d` | download episode for offline |
-| `x` | delete / remove from list / mark played |
-| `r` | resume last played |
-| `Space` | play / pause |
-| `← →` / `h l` | seek −15s / +30s |
-| `[` `]` | previous / next chapter |
-| `n` `p` | next / previous in the current context (queue or playlist) |
-| `-` `=` | speed down / up (remembered per show) |
-| `t` | sleep timer |
-| `g` | jump to a chapter |
-| `b` `B` | bookmark here / browse bookmarks |
-| `v` `z` | volume boost / skip-silence |
-| `f` | cycle filter (all / unplayed / downloaded) |
-| `J` `K` | reorder selected item down / up (Queue or playlist) |
-| `H` | recently played (resume) |
-| `A` | enter Podcast Index key/secret in-app |
-| `D` | toggle auto-download for the selected show |
-| `o` | save current episode to CurlyOS memory |
-| `Y` | Year-in-Review / listening stats |
-| `C` | settings screen |
-| `T` | cycle color theme |
-| `m` | mute |
-| `?` | help overlay |
-| `q` | quit |
+```
+1-6              switch view                 Enter   open show / play episode
+j/k  ↑ ↓         move selection              Esc     back out of a show
+/                search (Discover)           ?       help          q  quit
+Tab / Shift-Tab  cycle Discover topics
 
-> **Tip:** `x` is context-sensitive — in Playlists it deletes the playlist, inside
-> a playlist it removes the episode, in Queue it removes from the queue, in
-> Downloads it deletes the file, and elsewhere it toggles played/unplayed.
+Playback   Space play/pause · ←/→ (h/l) seek ∓15s · n/p next/prev · -/= speed
+           m mute · v volume 100→125→150→200% · z skip-silence · g chapters · [ ] chapter ∓
+Library    s subscribe · D toggle auto-download · i/e OPML import/export
+Episodes   a queue · P add to playlist · d download · x played/unplayed · f filter (All/Unplayed/Downloaded)
+Queue/PL   J/K reorder · x remove
+Save spots r resume last · b bookmark here · B browse bookmarks · H history
+More       t sleep timer · Y year-in-review · T cycle theme · C settings · o → curlyos memory
+```
 
-## Where data lives
+Press `?` in-app for the full keymap.
 
-- Config: `~/.config/curlypod/config.json`
-- State (subscriptions, queue, progress, downloads): the platform data dir, e.g.
-  `~/Library/Application Support/curlypod/` on macOS or
-  `~/.local/share/curlypod/` on Linux.
+---
 
-## Troubleshooting
+## Configuration & data
 
-- **"could not connect to mpv IPC socket"** — make sure `mpv` is installed and on
-  your `PATH` (`which mpv`).
-- **Search returns an auth error** — double-check your key/secret; the request is
-  signed with `SHA1(key + secret + unix_time)`.
+Everything is plain JSON, in platform-standard locations (overridable with
+`CURLYPOD_CONFIG_DIR` / `CURLYPOD_DATA_DIR`):
+
+- **Config** — `~/.config/curlypod/config.json` (Podcast Index key/secret, theme, default volume,
+  skip-silence, optional `curlyos_url`).
+- **Data** — `~/.local/share/curlypod/` (subscriptions, queue, playlists, progress, downloads,
+  bookmarks, per-show speeds, history, stats, inbox state) plus a `downloads/` folder for the
+  audio files. On macOS these live under `~/Library/Application Support/curlypod/`.
+
+No telemetry. No account. Your subscriptions and listening data never leave your machine
+(unless you opt into the curlyos memory note).
+
+---
+
+## Architecture
+
+```
+src/
+  main.rs     entry point; spawns mpv + the event loop; self-tests
+  app.rs      all state, views, key/mouse handling, queue/playlist/bookmark logic
+  ui.rs       pure rendering — tabs, list/detail, player bar, modals, artwork
+  player.rs   mpv bridge — spawns mpv headless, talks JSON IPC over a Unix socket
+  api.rs      Podcast Index client (SHA-1 auth, search + episodes)
+  store.rs    JSON persistence + OPML import/export
+  config.rs   config file + env-var resolution
+  models.rs   Podcast / Episode / Chapter / Playlist types
+  theme.rs    color themes
+  curlyos.rs  optional listening-note ingest into curlyos-core
+```
+
+- **mpv owns the audio.** curlypod spawns `mpv --idle --no-video --input-ipc-server=…` and drives
+  it with JSON commands (load, seek, speed, chapter, audio filters) while consuming position /
+  duration / chapter / ended events — so playback is reliable and the UI never blocks on it.
+- **State is JSON.** Every list, position, and stat is a small JSON file you can inspect, edit, or
+  back up. OPML import/export keeps you portable.
+
+## Requirements
+
+- **Rust** (stable) to build.
+- **mpv** on `PATH` for playback.
+- A free **Podcast Index** API key + secret for discovery (Library/Queue/Downloads work without).
+
+## License
+
+Personal project — all rights reserved unless a license file says otherwise.
