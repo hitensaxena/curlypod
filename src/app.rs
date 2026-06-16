@@ -1104,9 +1104,9 @@ impl App {
             return "Enter play · a queue · P playlist · d download · Esc back".into();
         }
         match self.view {
-            View::New => "Enter play · a queue · f filter · H history · R refresh".into(),
-            View::Discover => "/ search · Tab topics · Enter open · s save · A set key".into(),
-            View::Library => "Enter open · s unsub · D auto-dl · i/e OPML".into(),
+            View::New => "Enter play · a queue · f filter · ⇧H history · ⇧R refresh".into(),
+            View::Discover => "/ search · Tab topics · Enter open · s save · , settings".into(),
+            View::Library => "Enter open · s unsub · ⇧D auto-dl · i/e OPML".into(),
             View::Playlists => "Enter open · c new · x delete · J/K reorder inside".into(),
             View::Queue => "Enter play · x remove · J/K reorder · f filter".into(),
             View::Downloads => "Enter play offline · x delete · f filter".into(),
@@ -1121,6 +1121,17 @@ impl App {
             self.before_quit();
             return true;
         }
+
+        // Some terminals (kitty keyboard protocol) report Shift+letter as the
+        // lowercase letter plus a SHIFT modifier. Normalize to uppercase so the
+        // capital-letter bindings work everywhere.
+        let mut key = key;
+        if let KeyCode::Char(c) = key.code {
+            if c.is_ascii_lowercase() && key.modifiers.contains(KeyModifiers::SHIFT) {
+                key.code = KeyCode::Char(c.to_ascii_uppercase());
+            }
+        }
+
         if !matches!(self.modal, Modal::None) {
             self.handle_modal_key(key);
             return false;
@@ -1268,10 +1279,11 @@ impl App {
             KeyCode::Char('D') => self.toggle_auto_download(),
             KeyCode::Char('o') => self.send_to_curlyos(),
 
-            // Appearance.
+            // Appearance & overlays. Capitals need Shift, so each has a
+            // no-Shift alias too: y = stats, , = settings.
             KeyCode::Char('T') => self.cycle_theme(),
-            KeyCode::Char('Y') => self.modal = Modal::Stats,
-            KeyCode::Char('C') => {
+            KeyCode::Char('Y') | KeyCode::Char('y') => self.modal = Modal::Stats,
+            KeyCode::Char('C') | KeyCode::Char(',') => {
                 self.modal = Modal::Config;
                 self.modal_idx = 0;
             }

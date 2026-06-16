@@ -372,7 +372,27 @@ fn selftest_extras() -> Result<()> {
     app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
     assert!(app.skip_silence, "skip-silence on");
     assert!(config::load().skip_silence_default, "skip-silence persisted");
+    app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty())); // close config
     println!("config screen actions ✓");
+
+    // --- No-Shift aliases: ',' = settings, 'y' = stats ---
+    press(&mut app, ',');
+    assert!(matches!(app.modal, Modal::Config), "',' opens settings");
+    app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
+    press(&mut app, 'y');
+    assert!(matches!(app.modal, Modal::Stats), "'y' opens stats");
+    app.on_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::empty())); // dismiss stats (any key)
+    println!("no-shift aliases ✓");
+
+    // --- Shift+letter normalization: Char('t')+SHIFT must cycle theme, not open timer ---
+    let before = app.theme_idx;
+    app.on_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::SHIFT));
+    assert!(matches!(app.modal, Modal::None), "Shift+t did NOT open the sleep timer");
+    assert_ne!(app.theme_idx, before, "Shift+t cycled the theme");
+    // And plain 't' still opens the sleep timer.
+    press(&mut app, 't');
+    assert!(matches!(app.modal, Modal::SleepTimer), "plain t opens sleep timer");
+    println!("shift normalization ✓");
 
     println!("\nEXTRAS SELFTEST PASS");
     Ok(())
