@@ -33,6 +33,39 @@ pub struct Bookmark {
     pub created: i64,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ShowStat {
+    pub seconds: f64,
+    pub count: u64,
+}
+
+/// All-time listening statistics (for the Year-in-Review overlay).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Stats {
+    /// Total seconds of content listened.
+    pub seconds: f64,
+    /// Episodes finished.
+    pub finished: u64,
+    /// Per-show totals, keyed by feed title.
+    pub per_show: HashMap<String, ShowStat>,
+    /// Seconds listened per calendar day ("YYYY-MM-DD"), for streaks.
+    pub by_day: HashMap<String, f64>,
+}
+
+impl Stats {
+    /// Top shows by listening time, descending.
+    pub fn top_shows(&self, n: usize) -> Vec<(String, ShowStat)> {
+        let mut v: Vec<(String, ShowStat)> = self
+            .per_show
+            .iter()
+            .map(|(k, s)| (k.clone(), s.clone()))
+            .collect();
+        v.sort_by(|a, b| b.1.seconds.partial_cmp(&a.1.seconds).unwrap_or(std::cmp::Ordering::Equal));
+        v.truncate(n);
+        v
+    }
+}
+
 /// All persisted state. Each field maps to one JSON file in the data dir.
 pub struct Store {
     pub subscriptions: Vec<Podcast>,
@@ -54,6 +87,7 @@ pub struct Store {
     pub history: Vec<Episode>,
     /// Feeds whose new episodes auto-download.
     pub auto_download: std::collections::HashSet<i64>,
+    pub stats: Stats,
     data_dir: PathBuf,
 }
 
@@ -88,6 +122,7 @@ impl Store {
             bookmarks: parse(&data_dir, "bookmarks.json").unwrap_or_default(),
             history: parse(&data_dir, "history.json").unwrap_or_default(),
             auto_download: parse(&data_dir, "auto_download.json").unwrap_or_default(),
+            stats: parse(&data_dir, "stats.json").unwrap_or_default(),
             data_dir,
         }
     }
@@ -194,6 +229,40 @@ impl Store {
         };
         self.write("auto_download.json", &self.auto_download);
         now_on
+    }
+
+    // ---- Stats ---------------------------------------------------------
+
+    pub fn save_stats(&self) {
+        self.write("stats.json", &self.stats);
+    }
+
+    /// Accumulate listened seconds for a show and day (in memory; caller saves).
+    pub fn add_listen(&mut self, feed_title: &str, secs: f64, day: &str) {
+        let name = if feed_title.trim().is_empty() {
+            "Unknown".to_string()
+        } else {
+            feed_title.to_string()
+        };
+        self.stats.seconds += secs;
+        let s = self.stats.per_show.entry(name).or_default();
+        s.seconds += secs;
+        *self.stats.by_day.entry(day.to_string()).or_default() += secs;
+    }
+
+    pub fn record_finished(&mut self, feed_title: &str) {
+        let name = if feed_title.trim().is_empty() {
+            "Unknown".to_string()
+        } else {
+            feed_title.to_string()
+        };
+        self.stats.finished += 1;
+        self.stats.per_show.entry(name).or_default().count += 1;
+        self.save_stats();
+    }
+
+    pub fn day_seconds(&self, day: &str) -> f64 {
+        self.stats.by_day.get(day).copied().unwrap_or(0.0)
     }
 
     // ---- History -------------------------------------------------------

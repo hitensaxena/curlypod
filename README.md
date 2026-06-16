@@ -44,6 +44,12 @@ chapter navigation are rock solid.
 - **CurlyOS memory** — finishing an episode (or pressing `o`) pipes a listening
   note into [curlyos-core](http://localhost:8643) via `POST /api/ingest`. Set
   `curlyos_url` in config to point elsewhere, or `"off"` to disable.
+- **Year in Review / stats** — `Y` opens a listening dashboard: total time,
+  episodes finished, current streak, and your top shows as bars.
+- **Themes** — `T` cycles color themes (Coral, Nord, Gruvbox, Solarized, Mono);
+  your choice is remembered.
+- **Settings screen** — `C` opens an in-app config for theme, default volume,
+  skip-silence, CurlyOS, and your API key — no file editing needed.
 - **Resume last playback** — every episode remembers its position; press `r` to
   jump back into the last thing you were listening to.
 - **Queue** — line up episodes; auto-advances to the next when one ends.
@@ -134,6 +140,9 @@ curlypod
 | `A` | enter Podcast Index key/secret in-app |
 | `D` | toggle auto-download for the selected show |
 | `o` | save current episode to CurlyOS memory |
+| `Y` | Year-in-Review / listening stats |
+| `C` | settings screen |
+| `T` | cycle color theme |
 | `m` | mute |
 | `?` | help overlay |
 | `q` | quit |

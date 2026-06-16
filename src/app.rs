@@ -106,6 +106,10 @@ pub enum Modal {
     Bookmarks,
     /// Browse / resume recently played episodes.
     History,
+    /// Year-in-review listening statistics.
+    Stats,
+    /// Settings screen.
+    Config,
     /// Two-step API-key entry (true once the key is captured and we want the secret).
     ApiKey { secret_step: bool, key: String },
 }
@@ -121,6 +125,15 @@ pub const SLEEP_OPTIONS: &[(&str, i64)] = &[
 ];
 
 pub const VOLUME_LEVELS: &[f64] = &[100.0, 125.0, 150.0, 200.0];
+
+/// Settings-screen rows.
+pub const CONFIG_ROWS: &[&str] = &[
+    "Theme",
+    "Default volume",
+    "Skip-silence at start",
+    "CurlyOS memory",
+    "Podcast Index API key",
+];
 
 /// mpv audio filter that removes near-silent passages.
 const SKIP_SILENCE_AF: &str =
@@ -207,6 +220,7 @@ pub struct App {
     pub volume: f64,
     pub skip_silence: bool,
     pub filter: Filter,
+    pub theme_idx: usize,
 
     pub should_quit: bool,
     autosave_tick: u8,
@@ -273,9 +287,10 @@ impl App {
             text_input: String::new(),
             sleep_remaining: None,
             sleep_eoe: false,
-            volume: 100.0,
-            skip_silence: false,
+            volume: if cfg.default_volume > 0.0 { cfg.default_volume } else { 100.0 },
+            skip_silence: cfg.skip_silence_default,
             filter: Filter::All,
+            theme_idx: crate::theme::index_of(&cfg.theme),
             should_quit: false,
             autosave_tick: 0,
             picker,
@@ -304,6 +319,73 @@ impl App {
 
     pub fn drilled(&self) -> bool {
         !matches!(self.drill, Drill::None)
+    }
+
+    pub fn theme(&self) -> crate::theme::Theme {
+        crate::theme::THEMES[self.theme_idx]
+    }
+
+    fn cycle_theme(&mut self) {
+        self.theme_idx = (self.theme_idx + 1) % crate::theme::THEMES.len();
+        self.cfg.theme = self.theme().name.to_string();
+        let _ = crate::config::save(&self.cfg);
+        self.set_status(format!("Theme: {}", self.theme().name));
+    }
+
+    /// Display value for a config-screen row.
+    pub fn config_value(&self, idx: usize) -> String {
+        match idx {
+            0 => self.theme().name.to_string(),
+            1 => format!("{}%", self.volume as i64),
+            2 => if self.skip_silence { "on" } else { "off" }.to_string(),
+            3 => match crate::curlyos::base_url(&self.cfg.curlyos_url) {
+                Some(u) => u,
+                None => "off".to_string(),
+            },
+            4 => if self.api.is_some() { "set ✓" } else { "not set" }.to_string(),
+            _ => String::new(),
+        }
+    }
+
+    /// Act on the selected config row (Enter / →).
+    fn config_action(&mut self) {
+        match self.modal_idx {
+            0 => self.cycle_theme(),
+            1 => {
+                let cur = self.volume;
+                let idx = VOLUME_LEVELS
+                    .iter()
+                    .position(|v| (v - cur).abs() < 0.1)
+                    .map(|i| (i + 1) % VOLUME_LEVELS.len())
+                    .unwrap_or(0);
+                self.volume = VOLUME_LEVELS[idx];
+                self.cfg.default_volume = self.volume;
+                let _ = self.player_tx.send(PlayerCmd::SetVolume(self.volume));
+                let _ = crate::config::save(&self.cfg);
+            }
+            2 => {
+                self.skip_silence = !self.skip_silence;
+                self.cfg.skip_silence_default = self.skip_silence;
+                let _ = self.player_tx.send(PlayerCmd::SetAf(
+                    if self.skip_silence { SKIP_SILENCE_AF.into() } else { String::new() },
+                ));
+                let _ = crate::config::save(&self.cfg);
+            }
+            3 => {
+                // Cycle on (default localhost) <-> off.
+                self.cfg.curlyos_url = if crate::curlyos::base_url(&self.cfg.curlyos_url).is_some() {
+                    "off".to_string()
+                } else {
+                    String::new()
+                };
+                let _ = crate::config::save(&self.cfg);
+            }
+            4 => {
+                self.modal = Modal::ApiKey { secret_step: false, key: String::new() };
+                self.text_input.clear();
+            }
+            _ => {}
+        }
     }
 
     /// Episodes currently shown in the list pane while drilled in (unfiltered).
@@ -791,6 +873,7 @@ impl App {
         };
         let key = ep.key();
         self.store.mark_finished(&key);
+        self.store.record_finished(&ep.feed_title);
         self.ingest_listened(&ep); // pipe completion into curlyos memory
 
         // "Sleep at end of episode" stops here instead of advancing.
@@ -930,18 +1013,36 @@ impl App {
     }
 
     fn on_player_event(&mut self, ev: PlayerEvent) {
-        let Some(np) = self.np.as_mut() else {
-            return;
-        };
         match ev {
-            PlayerEvent::Position(p) => np.position = p,
-            PlayerEvent::Duration(d) => np.duration = d,
-            PlayerEvent::Paused(b) => np.paused = b,
-            PlayerEvent::Speed(s) => np.speed = s,
-            PlayerEvent::Chapters(c) => np.chapters = c,
-            PlayerEvent::Loaded => {}
+            PlayerEvent::Position(p) => {
+                // Accumulate listened time from the forward delta (ignore seeks).
+                let info = if let Some(np) = self.np.as_mut() {
+                    let delta = p - np.position;
+                    np.position = p;
+                    Some((np.episode.feed_title.clone(), delta))
+                } else {
+                    None
+                };
+                if let Some((feed, delta)) = info {
+                    if delta > 0.0 && delta < 5.0 {
+                        let day = today();
+                        self.store.add_listen(&feed, delta, &day);
+                    }
+                }
+            }
             PlayerEvent::Ended => self.advance_after_end(),
             PlayerEvent::Error(e) => self.set_status(format!("Player: {e}")),
+            other => {
+                if let Some(np) = self.np.as_mut() {
+                    match other {
+                        PlayerEvent::Duration(d) => np.duration = d,
+                        PlayerEvent::Paused(b) => np.paused = b,
+                        PlayerEvent::Speed(s) => np.speed = s,
+                        PlayerEvent::Chapters(c) => np.chapters = c,
+                        _ => {}
+                    }
+                }
+            }
         }
     }
 
@@ -993,6 +1094,7 @@ impl App {
                 self.save_current_position();
                 self.store.save_progress();
                 self.store.save_last();
+                self.store.save_stats();
             }
         }
     }
@@ -1165,6 +1267,14 @@ impl App {
             // CurlyOS integration.
             KeyCode::Char('D') => self.toggle_auto_download(),
             KeyCode::Char('o') => self.send_to_curlyos(),
+
+            // Appearance.
+            KeyCode::Char('T') => self.cycle_theme(),
+            KeyCode::Char('Y') => self.modal = Modal::Stats,
+            KeyCode::Char('C') => {
+                self.modal = Modal::Config;
+                self.modal_idx = 0;
+            }
             _ => {}
         }
         false
@@ -1188,9 +1298,20 @@ impl App {
 
     fn handle_modal_key(&mut self, key: KeyEvent) {
         match &self.modal {
-            Modal::Help => {
+            Modal::Help | Modal::Stats => {
                 self.modal = Modal::None;
             }
+            Modal::Config => match key.code {
+                KeyCode::Esc => self.modal = Modal::None,
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.modal_idx = (self.modal_idx + 1).min(CONFIG_ROWS.len() - 1);
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.modal_idx = self.modal_idx.saturating_sub(1);
+                }
+                KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => self.config_action(),
+                _ => {}
+            },
             Modal::PlaylistPicker(ep) => {
                 let ep = ep.clone();
                 let n = self.store.playlists.len();
@@ -1845,6 +1966,28 @@ fn unix_now() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// Today's date as "YYYY-MM-DD" (UTC) for daily stats bucketing.
+pub fn today() -> String {
+    chrono::Utc::now().format("%Y-%m-%d").to_string()
+}
+
+/// Current listening streak: consecutive days up to today with any listening.
+pub fn listening_streak(store: &Store) -> u64 {
+    use chrono::Duration;
+    let mut day = chrono::Utc::now().date_naive();
+    let mut streak = 0u64;
+    loop {
+        let key = day.format("%Y-%m-%d").to_string();
+        if store.day_seconds(&key) > 0.0 {
+            streak += 1;
+            day -= Duration::days(1);
+        } else {
+            break;
+        }
+    }
+    streak
 }
 
 fn expand_tilde(path: &str) -> String {

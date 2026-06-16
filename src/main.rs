@@ -5,6 +5,7 @@ mod curlyos;
 mod models;
 mod player;
 mod store;
+mod theme;
 mod ui;
 
 use anyhow::Result;
@@ -51,6 +52,9 @@ async fn main() -> Result<()> {
     }
     if std::env::args().nth(1).as_deref() == Some("selftest-curlyos") {
         return selftest_curlyos();
+    }
+    if std::env::args().nth(1).as_deref() == Some("selftest-extras") {
+        return selftest_extras();
     }
     if std::env::args().nth(1).as_deref() == Some("selftest-curlyos-live") {
         return selftest_curlyos_live().await;
@@ -301,6 +305,76 @@ fn selftest_ui() -> Result<()> {
     println!("queue removal ✓");
 
     println!("\nUI SELFTEST PASS");
+    Ok(())
+}
+
+fn selftest_extras() -> Result<()> {
+    use app::Modal;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use models::Episode;
+    use player::PlayerEvent;
+    isolate_data_dir("extras");
+
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<AppEvent>();
+    let (ptx, _prx) = tokio::sync::mpsc::unbounded_channel();
+    let cfg = config::Config::default();
+    let mut app = App::new(&cfg, tx, ptx, None);
+    let press = |app: &mut App, c: char| {
+        app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty()));
+    };
+
+    // --- Theme cycles and persists ---
+    let t0 = app.theme().name;
+    press(&mut app, 'T');
+    let t1 = app.theme().name;
+    assert_ne!(t0, t1, "theme changed");
+    assert_eq!(config::load().theme, t1, "theme persisted to config");
+    println!("theme cycle + persist ✓");
+
+    // --- Stats accumulate from playback + finish ---
+    let ep = Episode {
+        id: 1,
+        title: "Ep".into(),
+        description: String::new(),
+        date_published: 0,
+        enclosure_url: "http://h/1.mp3".into(),
+        duration: 100,
+        image: String::new(),
+        feed_id: 1,
+        feed_title: "MyShow".into(),
+        guid: "g1".into(),
+        chapters_url: String::new(),
+    };
+    app.store.queue = vec![ep];
+    press(&mut app, '5'); // Queue
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty())); // play -> np set
+    assert!(app.np.is_some(), "playing");
+    for pos in [1.0, 2.0, 3.5] {
+        app.on_app_event(AppEvent::Player(PlayerEvent::Position(pos)));
+    }
+    assert!((app.store.stats.seconds - 3.5).abs() < 0.01, "3.5s listened");
+    assert!(app.store.stats.per_show.contains_key("MyShow"), "per-show tracked");
+    assert!(app::listening_streak(&app.store) >= 1, "streak counts today");
+    app.on_app_event(AppEvent::Player(PlayerEvent::Ended));
+    assert_eq!(app.store.stats.finished, 1, "finish recorded");
+    println!("stats accumulation ✓");
+
+    // --- Config screen actions persist ---
+    press(&mut app, 'C');
+    assert!(matches!(app.modal, Modal::Config), "config open");
+    // Row 1 = Default volume; cycle it.
+    app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()));
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+    assert_eq!(app.volume, 125.0, "volume cycled");
+    assert_eq!(config::load().default_volume, 125.0, "volume persisted");
+    // Row 2 = skip-silence; toggle.
+    app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()));
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+    assert!(app.skip_silence, "skip-silence on");
+    assert!(config::load().skip_silence_default, "skip-silence persisted");
+    println!("config screen actions ✓");
+
+    println!("\nEXTRAS SELFTEST PASS");
     Ok(())
 }
 

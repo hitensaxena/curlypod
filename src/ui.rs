@@ -10,11 +10,26 @@ use ratatui::widgets::{
 use ratatui::Frame;
 use ratatui_image::StatefulImage;
 
-const ACCENT: Color = Color::Rgb(0xff, 0x7a, 0x59); // warm coral
-const DIM: Color = Color::Rgb(0x80, 0x80, 0x80);
-const MUTED: Color = Color::Rgb(0xb0, 0xb0, 0xb0);
+// The active theme for the current frame (set at the top of draw()).
+thread_local! {
+    static CURRENT: std::cell::Cell<crate::theme::Theme> =
+        std::cell::Cell::new(crate::theme::THEMES[0]);
+}
+fn accent() -> Color {
+    CURRENT.with(|c| c.get().accent)
+}
+fn dim() -> Color {
+    CURRENT.with(|c| c.get().dim)
+}
+fn muted() -> Color {
+    CURRENT.with(|c| c.get().muted)
+}
+fn hi() -> Color {
+    CURRENT.with(|c| c.get().hi)
+}
 
 pub fn draw(f: &mut Frame, app: &mut App) {
+    CURRENT.with(|c| c.set(app.theme()));
     let area = f.area();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -38,8 +53,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     // Details block; reserve an image area at top when artwork is ready.
     let info_block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(DIM))
-        .title(Span::styled(" Details ", Style::default().fg(MUTED)));
+        .border_style(Style::default().fg(dim()))
+        .title(Span::styled(" Details ", Style::default().fg(muted())));
     let info_inner = info_block.inner(cols[1]);
     f.render_widget(info_block, cols[1]);
 
@@ -77,11 +92,11 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
                 format!(" {label} "),
                 Style::default()
                     .fg(Color::Black)
-                    .bg(ACCENT)
+                    .bg(accent())
                     .add_modifier(Modifier::BOLD),
             )
         } else {
-            Span::styled(format!(" {label} "), Style::default().fg(MUTED))
+            Span::styled(format!(" {label} "), Style::default().fg(muted()))
         }
     };
 
@@ -94,7 +109,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     let tabs = Line::from(vec![
         Span::styled(
             "  curlypod ",
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            Style::default().fg(accent()).add_modifier(Modifier::BOLD),
         ),
         Span::raw(" "),
         tab(&new_label, View::New),
@@ -107,7 +122,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
 
     let second = if app.searching {
         Line::from(vec![
-            Span::styled("  search: ", Style::default().fg(ACCENT)),
+            Span::styled("  search: ", Style::default().fg(accent())),
             Span::styled(
                 format!("{}▏", app.search_input),
                 Style::default()
@@ -127,14 +142,14 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
             Drill::None => String::new(),
         };
         Line::from(vec![
-            Span::styled("  ‹ ", Style::default().fg(ACCENT)),
+            Span::styled("  ‹ ", Style::default().fg(accent())),
             Span::styled(
                 truncate(&name, 56),
                 Style::default()
                     .fg(Color::White)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled("   (Esc to go back)", Style::default().fg(DIM)),
+            Span::styled("   (Esc to go back)", Style::default().fg(dim())),
         ])
     } else if app.view == View::Discover {
         let mut spans = vec![Span::raw("  ")];
@@ -144,25 +159,25 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
                     format!(" {label} "),
                     Style::default()
                         .fg(Color::Black)
-                        .bg(MUTED)
+                        .bg(muted())
                         .add_modifier(Modifier::BOLD),
                 ));
             } else {
-                spans.push(Span::styled(format!(" {label} "), Style::default().fg(DIM)));
+                spans.push(Span::styled(format!(" {label} "), Style::default().fg(dim())));
             }
         }
         Line::from(spans)
     } else {
         Line::from(Span::styled(
             "  ↑↓ navigate · Enter open/play · ? help",
-            Style::default().fg(DIM),
+            Style::default().fg(dim()),
         ))
     };
 
     let p = Paragraph::new(vec![Line::raw(""), tabs, second]).block(
         Block::default()
             .borders(Borders::BOTTOM)
-            .border_style(Style::default().fg(DIM)),
+            .border_style(Style::default().fg(dim())),
     );
     f.render_widget(p, area);
 }
@@ -227,14 +242,14 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect) {
                     .iter()
                     .map(|pl| {
                         ListItem::new(Line::from(vec![
-                            Span::styled("≡ ", Style::default().fg(ACCENT)),
+                            Span::styled("≡ ", Style::default().fg(accent())),
                             Span::styled(
                                 truncate(&pl.name, 38),
                                 Style::default().fg(Color::White),
                             ),
                             Span::styled(
                                 format!("  ({} eps)", pl.episodes.len()),
-                                Style::default().fg(DIM),
+                                Style::default().fg(dim()),
                             ),
                         ]))
                     })
@@ -253,7 +268,7 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect) {
     let list = if items.is_empty() {
         List::new(vec![ListItem::new(Line::styled(
             empty_hint(app),
-            Style::default().fg(DIM),
+            Style::default().fg(dim()),
         ))])
     } else {
         List::new(items)
@@ -261,15 +276,15 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect) {
     .block(
         Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(DIM))
+            .border_style(Style::default().fg(dim()))
             .title(Span::styled(
                 format!(" {title} "),
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                Style::default().fg(accent()).add_modifier(Modifier::BOLD),
             )),
     )
     .highlight_style(
         Style::default()
-            .bg(Color::Rgb(0x2a, 0x2a, 0x2a))
+            .bg(hi())
             .add_modifier(Modifier::BOLD),
     )
     .highlight_symbol("▌ ");
@@ -284,7 +299,7 @@ fn episode_item(app: &App, e: &crate::models::Episode) -> ListItem<'static> {
     let prog = app.store.progress_for(&key);
     let marker = match prog {
         Some(p) if p.finished => Span::styled("✓ ", Style::default().fg(Color::Green)),
-        Some(p) if p.position > 30.0 => Span::styled("◔ ", Style::default().fg(ACCENT)),
+        Some(p) if p.position > 30.0 => Span::styled("◔ ", Style::default().fg(accent())),
         _ => Span::raw("  "),
     };
     let dl = if app.store.download_path(&key).is_some() {
@@ -302,17 +317,17 @@ fn episode_item(app: &App, e: &crate::models::Episode) -> ListItem<'static> {
         dl,
         Span::raw(" "),
         Span::styled(truncate(&e.title, 44), Style::default().fg(Color::White)),
-        Span::styled(format!("{dur}  {}", fmt_date(e.date_published)), Style::default().fg(DIM)),
+        Span::styled(format!("{dur}  {}", fmt_date(e.date_published)), Style::default().fg(dim())),
     ]))
 }
 
 fn queue_item(i: usize, e: &crate::models::Episode) -> ListItem<'static> {
     ListItem::new(Line::from(vec![
-        Span::styled(format!(" {}. ", i + 1), Style::default().fg(ACCENT)),
+        Span::styled(format!(" {}. ", i + 1), Style::default().fg(accent())),
         Span::styled(truncate(&e.title, 42), Style::default().fg(Color::White)),
         Span::styled(
             format!("  · {}", truncate(&e.feed_title, 20)),
-            Style::default().fg(DIM),
+            Style::default().fg(dim()),
         ),
     ]))
 }
@@ -322,14 +337,14 @@ fn download_item(app: &App, e: &crate::models::Episode) -> ListItem<'static> {
     ListItem::new(Line::from(vec![
         Span::styled("⬇ ", Style::default().fg(Color::Green)),
         Span::styled(truncate(&e.title, 40), Style::default().fg(Color::White)),
-        Span::styled(format!("  {}", fmt_size(size)), Style::default().fg(DIM)),
+        Span::styled(format!("  {}", fmt_size(size)), Style::default().fg(dim())),
     ]))
 }
 
 fn inbox_item(app: &App, e: &crate::models::Episode) -> ListItem<'static> {
     let key = e.key();
     let dot = if app.store.is_new(e) {
-        Span::styled("● ", Style::default().fg(ACCENT))
+        Span::styled("● ", Style::default().fg(accent()))
     } else if app.store.progress_for(&key).map(|p| p.finished).unwrap_or(false) {
         Span::styled("✓ ", Style::default().fg(Color::Green))
     } else {
@@ -347,7 +362,7 @@ fn inbox_item(app: &App, e: &crate::models::Episode) -> ListItem<'static> {
         Span::styled(truncate(&e.title, 40), Style::default().fg(Color::White)),
         Span::styled(
             format!("  · {}  {}", truncate(&e.feed_title, 18), fmt_date(e.date_published)),
-            Style::default().fg(DIM),
+            Style::default().fg(dim()),
         ),
     ]))
 }
@@ -369,7 +384,7 @@ fn podcast_item<'a>(app: &App, p: &'a crate::models::Podcast) -> ListItem<'a> {
         Span::styled(truncate(&p.title, 38), Style::default().fg(Color::White)),
         Span::styled(
             format!("  · {}", truncate(&p.author, 22)),
-            Style::default().fg(DIM),
+            Style::default().fg(dim()),
         ),
     ]))
 }
@@ -391,7 +406,7 @@ fn draw_info_text(f: &mut Frame, app: &App, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         ));
         if !e.feed_title.is_empty() && !app.drilled() {
-            lines.push(Line::styled(e.feed_title.clone(), Style::default().fg(ACCENT)));
+            lines.push(Line::styled(e.feed_title.clone(), Style::default().fg(accent())));
         }
         lines.push(Line::raw(""));
         let mut meta = Vec::new();
@@ -406,10 +421,10 @@ fn draw_info_text(f: &mut Frame, app: &App, area: Rect) {
                 meta.push(format!("◔ {} in", fmt_time(pr.position)));
             }
         }
-        lines.push(Line::styled(meta.join("   "), Style::default().fg(ACCENT)));
+        lines.push(Line::styled(meta.join("   "), Style::default().fg(accent())));
         lines.push(Line::raw(""));
         for l in wrap_text(&e.description, 320) {
-            lines.push(Line::styled(l, Style::default().fg(MUTED)));
+            lines.push(Line::styled(l, Style::default().fg(muted())));
         }
     } else if let Some(p) = info_podcast(app) {
         lines.push(Line::styled(
@@ -419,7 +434,7 @@ fn draw_info_text(f: &mut Frame, app: &App, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         ));
         if !p.author.is_empty() {
-            lines.push(Line::styled(p.author.clone(), Style::default().fg(ACCENT)));
+            lines.push(Line::styled(p.author.clone(), Style::default().fg(accent())));
         }
         lines.push(Line::raw(""));
         let mut meta = Vec::new();
@@ -430,19 +445,19 @@ fn draw_info_text(f: &mut Frame, app: &App, area: Rect) {
             meta.push("★ in Library".into());
         }
         if !meta.is_empty() {
-            lines.push(Line::styled(meta.join("   ·   "), Style::default().fg(DIM)));
+            lines.push(Line::styled(meta.join("   ·   "), Style::default().fg(dim())));
         }
         if !p.categories.is_empty() {
-            lines.push(Line::styled(p.categories.clone(), Style::default().fg(DIM)));
+            lines.push(Line::styled(p.categories.clone(), Style::default().fg(dim())));
         }
         lines.push(Line::raw(""));
         for l in wrap_text(&p.description, 320) {
-            lines.push(Line::styled(l, Style::default().fg(MUTED)));
+            lines.push(Line::styled(l, Style::default().fg(muted())));
         }
     } else {
         lines.push(Line::styled(
             "Select an item to see details.",
-            Style::default().fg(DIM),
+            Style::default().fg(dim()),
         ));
     }
 
@@ -453,10 +468,10 @@ fn draw_info_text(f: &mut Frame, app: &App, area: Rect) {
 fn draw_player(f: &mut Frame, app: &App, area: Rect) {
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(ACCENT))
+        .border_style(Style::default().fg(accent()))
         .title(Span::styled(
             " Now Playing ",
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            Style::default().fg(accent()).add_modifier(Modifier::BOLD),
         ));
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -464,7 +479,7 @@ fn draw_player(f: &mut Frame, app: &App, area: Rect) {
     let Some(np) = &app.np else {
         let p = Paragraph::new(Line::styled(
             "Nothing playing — select an episode and press Enter (or r to resume).",
-            Style::default().fg(DIM),
+            Style::default().fg(dim()),
         ));
         f.render_widget(p, inner);
         return;
@@ -483,7 +498,7 @@ fn draw_player(f: &mut Frame, app: &App, area: Rect) {
     let title = Line::from(vec![
         Span::styled(
             format!("{state_icon}  "),
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            Style::default().fg(accent()).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             truncate(&np.episode.title, 54),
@@ -493,7 +508,7 @@ fn draw_player(f: &mut Frame, app: &App, area: Rect) {
         ),
         Span::styled(
             format!("   {}", truncate(&np.episode.feed_title, 26)),
-            Style::default().fg(DIM),
+            Style::default().fg(dim()),
         ),
     ]);
     f.render_widget(Paragraph::new(title), rows[0]);
@@ -504,7 +519,7 @@ fn draw_player(f: &mut Frame, app: &App, area: Rect) {
         0.0
     };
     let gauge = Gauge::default()
-        .gauge_style(Style::default().fg(ACCENT).bg(Color::Rgb(0x30, 0x30, 0x30)))
+        .gauge_style(Style::default().fg(accent()).bg(Color::Rgb(0x30, 0x30, 0x30)))
         .ratio(ratio)
         .label(Span::styled(
             format!("{} / {}", fmt_time(np.position), fmt_time(np.duration)),
@@ -518,22 +533,22 @@ fn draw_player(f: &mut Frame, app: &App, area: Rect) {
     if let Some((i, ch)) = np.current_chapter() {
         controls.push(Span::styled(
             format!("▸ Ch {}/{}: {}", i + 1, np.chapters.len(), truncate(&ch.title, 26)),
-            Style::default().fg(ACCENT),
+            Style::default().fg(accent()),
         ));
         controls.push(Span::raw("   "));
     }
     controls.push(Span::styled(
         format!("{:.1}×", np.speed),
-        Style::default().fg(MUTED),
+        Style::default().fg(muted()),
     ));
     if (app.volume - 100.0).abs() > 0.1 {
         controls.push(Span::styled(
             format!("  🔊{}%", app.volume as i64),
-            Style::default().fg(ACCENT),
+            Style::default().fg(accent()),
         ));
     }
     if app.skip_silence {
-        controls.push(Span::styled("  ✂silence", Style::default().fg(ACCENT)));
+        controls.push(Span::styled("  ✂silence", Style::default().fg(accent())));
     }
     if np.muted {
         controls.push(Span::styled("  🔇", Style::default().fg(Color::Red)));
@@ -541,14 +556,14 @@ fn draw_player(f: &mut Frame, app: &App, area: Rect) {
     if let Some(rem) = app.sleep_remaining {
         controls.push(Span::styled(
             format!("  💤{}", fmt_time(rem)),
-            Style::default().fg(ACCENT),
+            Style::default().fg(accent()),
         ));
     } else if app.sleep_eoe {
-        controls.push(Span::styled("  💤eoe", Style::default().fg(ACCENT)));
+        controls.push(Span::styled("  💤eoe", Style::default().fg(accent())));
     }
     controls.push(Span::styled(
         "   t sleep  g chapters  b bookmark",
-        Style::default().fg(DIM),
+        Style::default().fg(dim()),
     ));
     f.render_widget(Paragraph::new(Line::from(controls)), rows[2]);
 }
@@ -556,8 +571,8 @@ fn draw_player(f: &mut Frame, app: &App, area: Rect) {
 fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     let spinner = if app.loading { "⣾ " } else { "" };
     let p = Paragraph::new(Line::from(vec![
-        Span::styled(format!(" {spinner}"), Style::default().fg(ACCENT)),
-        Span::styled(app.status.clone(), Style::default().fg(MUTED)),
+        Span::styled(format!(" {spinner}"), Style::default().fg(accent())),
+        Span::styled(app.status.clone(), Style::default().fg(muted())),
     ]));
     f.render_widget(p, area);
 }
@@ -578,6 +593,8 @@ fn draw_modal(f: &mut Frame, app: &App, area: Rect) {
         Modal::Chapters => draw_chapters(f, app, area),
         Modal::Bookmarks => draw_bookmarks(f, app, area),
         Modal::History => draw_history(f, app, area),
+        Modal::Stats => draw_stats(f, app, area),
+        Modal::Config => draw_config(f, app, area),
         Modal::ApiKey { secret_step, .. } => {
             let title = if *secret_step {
                 " API setup — paste SECRET (Enter) "
@@ -589,6 +606,108 @@ fn draw_modal(f: &mut Frame, app: &App, area: Rect) {
     }
 }
 
+fn fmt_hours(secs: f64) -> String {
+    let total_min = (secs / 60.0).round() as i64;
+    let h = total_min / 60;
+    let m = total_min % 60;
+    if h > 0 {
+        format!("{h}h {m:02}m")
+    } else {
+        format!("{m}m")
+    }
+}
+
+fn draw_config(f: &mut Frame, app: &App, area: Rect) {
+    use crate::app::CONFIG_ROWS;
+    let items: Vec<ListItem> = CONFIG_ROWS
+        .iter()
+        .enumerate()
+        .map(|(i, label)| {
+            ListItem::new(Line::from(vec![
+                Span::styled(format!("  {label:<24}"), Style::default().fg(Color::White)),
+                Span::styled(
+                    app.config_value(i),
+                    Style::default().fg(accent()).add_modifier(Modifier::BOLD),
+                ),
+            ]))
+        })
+        .collect();
+    let h = (items.len() as u16 + 4).min(area.height.saturating_sub(2));
+    let rect = centered(area, 56, h);
+    f.render_widget(Clear, rect);
+    let list = List::new(items)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(accent()))
+                .title(Span::styled(
+                    " ⚙ Settings — Enter/→ to change, Esc to close ",
+                    Style::default().fg(accent()).add_modifier(Modifier::BOLD),
+                )),
+        )
+        .highlight_style(Style::default().bg(hi()).add_modifier(Modifier::BOLD))
+        .highlight_symbol("▌ ");
+    let mut state = ListState::default();
+    state.select(Some(app.modal_idx.min(CONFIG_ROWS.len() - 1)));
+    f.render_stateful_widget(list, rect, &mut state);
+}
+
+fn draw_stats(f: &mut Frame, app: &App, area: Rect) {
+    let rect = centered(area, 64, 22);
+    f.render_widget(Clear, rect);
+    let s = &app.store.stats;
+    let streak = crate::app::listening_streak(&app.store);
+
+    let stat = |label: &str, value: String| {
+        Line::from(vec![
+            Span::styled(format!("  {label:<20}"), Style::default().fg(muted())),
+            Span::styled(value, Style::default().fg(accent()).add_modifier(Modifier::BOLD)),
+        ])
+    };
+
+    let mut lines = vec![
+        Line::raw(""),
+        stat("Time listened", fmt_hours(s.seconds)),
+        stat("Episodes finished", s.finished.to_string()),
+        stat("Current streak", format!("{streak} day{}", if streak == 1 { "" } else { "s" })),
+        stat("Shows followed", app.store.subscriptions.len().to_string()),
+        stat("Bookmarks", app.store.bookmarks.len().to_string()),
+        stat("Downloads", app.store.downloads.len().to_string()),
+        Line::raw(""),
+        Line::styled("  Top shows by time", Style::default().fg(muted()).add_modifier(Modifier::BOLD)),
+    ];
+
+    let top = s.top_shows(6);
+    let max = top.first().map(|(_, st)| st.seconds).unwrap_or(1.0).max(1.0);
+    if top.is_empty() {
+        lines.push(Line::styled(
+            "  Nothing yet — go listen to something!",
+            Style::default().fg(dim()),
+        ));
+    } else {
+        for (name, st) in &top {
+            let bar_w = ((st.seconds / max) * 28.0).round() as usize;
+            let bar: String = "█".repeat(bar_w.max(1));
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {:<22} ", truncate(name, 20)), Style::default().fg(Color::White)),
+                Span::styled(bar, Style::default().fg(accent())),
+                Span::styled(format!(" {}", fmt_hours(st.seconds)), Style::default().fg(dim())),
+            ]));
+        }
+    }
+
+    let p = Paragraph::new(lines).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(accent()))
+            .title(Span::styled(
+                " ◆ Your Listening — Year in Review ",
+                Style::default().fg(accent()).add_modifier(Modifier::BOLD),
+            )),
+    );
+    f.render_widget(p, rect);
+}
+
 fn draw_history(f: &mut Frame, app: &App, area: Rect) {
     if app.store.history.is_empty() {
         let rect = centered(area, 50, 3);
@@ -596,12 +715,12 @@ fn draw_history(f: &mut Frame, app: &App, area: Rect) {
         f.render_widget(
             Paragraph::new(Line::styled(
                 "  Nothing played yet.",
-                Style::default().fg(DIM),
+                Style::default().fg(dim()),
             ))
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .border_style(Style::default().fg(ACCENT))
+                    .border_style(Style::default().fg(accent()))
                     .title(" Recently played "),
             ),
             rect,
@@ -620,11 +739,11 @@ fn draw_history(f: &mut Frame, app: &App, area: Rect) {
                 .map(|p| format!("  ◔ {}", fmt_time(p.position)))
                 .unwrap_or_default();
             ListItem::new(Line::from(vec![
-                Span::styled("↺ ", Style::default().fg(ACCENT)),
+                Span::styled("↺ ", Style::default().fg(accent())),
                 Span::styled(truncate(&e.title, 42), Style::default().fg(Color::White)),
                 Span::styled(
                     format!("  · {}{}", truncate(&e.feed_title, 18), resume),
-                    Style::default().fg(DIM),
+                    Style::default().fg(dim()),
                 ),
             ]))
         })
@@ -640,15 +759,15 @@ fn modal_list(f: &mut Frame, area: Rect, title: &str, items: Vec<ListItem>, sel:
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(ACCENT))
+                .border_style(Style::default().fg(accent()))
                 .title(Span::styled(
                     title.to_string(),
-                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                    Style::default().fg(accent()).add_modifier(Modifier::BOLD),
                 )),
         )
         .highlight_style(
             Style::default()
-                .bg(Color::Rgb(0x2a, 0x2a, 0x2a))
+                .bg(hi())
                 .add_modifier(Modifier::BOLD),
         )
         .highlight_symbol("▌ ");
@@ -669,7 +788,7 @@ fn draw_sleep_timer(f: &mut Frame, app: &App, area: Rect) {
             let mark = if active { "● " } else { "  " };
             ListItem::new(Line::styled(
                 format!("{mark}{label}"),
-                Style::default().fg(if active { ACCENT } else { Color::White }),
+                Style::default().fg(if active { accent() } else { Color::White }),
             ))
         })
         .collect();
@@ -688,11 +807,11 @@ fn draw_chapters(f: &mut Frame, app: &App, area: Rect) {
             ListItem::new(Line::from(vec![
                 Span::styled(
                     format!("{:>8}  ", fmt_time(c.start)),
-                    Style::default().fg(if here { ACCENT } else { DIM }),
+                    Style::default().fg(if here { accent() } else { dim() }),
                 ),
                 Span::styled(
                     truncate(&c.title, 44),
-                    Style::default().fg(if here { ACCENT } else { Color::White }),
+                    Style::default().fg(if here { accent() } else { Color::White }),
                 ),
             ]))
         })
@@ -707,12 +826,12 @@ fn draw_bookmarks(f: &mut Frame, app: &App, area: Rect) {
         f.render_widget(
             Paragraph::new(Line::styled(
                 "  No bookmarks yet — press b while playing.",
-                Style::default().fg(DIM),
+                Style::default().fg(dim()),
             ))
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .border_style(Style::default().fg(ACCENT))
+                    .border_style(Style::default().fg(accent()))
                     .title(" Bookmarks "),
             ),
             rect,
@@ -725,11 +844,11 @@ fn draw_bookmarks(f: &mut Frame, app: &App, area: Rect) {
         .iter()
         .map(|b| {
             ListItem::new(Line::from(vec![
-                Span::styled("🔖 ", Style::default().fg(ACCENT)),
+                Span::styled("🔖 ", Style::default().fg(accent())),
                 Span::styled(truncate(&b.episode.title, 40), Style::default().fg(Color::White)),
                 Span::styled(
                     format!("  @ {}  · {}", fmt_time(b.position), truncate(&b.episode.feed_title, 18)),
-                    Style::default().fg(DIM),
+                    Style::default().fg(dim()),
                 ),
             ]))
         })
@@ -773,22 +892,22 @@ fn draw_playlist_picker(f: &mut Frame, app: &App, area: Rect) {
         .collect();
     items.push(ListItem::new(Line::styled(
         "  ＋ New playlist…",
-        Style::default().fg(ACCENT),
+        Style::default().fg(accent()),
     )));
 
     let list = List::new(items)
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(ACCENT))
+                .border_style(Style::default().fg(accent()))
                 .title(Span::styled(
                     " Add to playlist ",
-                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                    Style::default().fg(accent()).add_modifier(Modifier::BOLD),
                 )),
         )
         .highlight_style(
             Style::default()
-                .bg(Color::Rgb(0x2a, 0x2a, 0x2a))
+                .bg(hi())
                 .add_modifier(Modifier::BOLD),
         )
         .highlight_symbol("▌ ");
@@ -812,10 +931,10 @@ fn draw_text_prompt(f: &mut Frame, app: &App, area: Rect, title: &str) {
     .block(
         Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(ACCENT))
+            .border_style(Style::default().fg(accent()))
             .title(Span::styled(
                 title.to_string(),
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                Style::default().fg(accent()).add_modifier(Modifier::BOLD),
             )),
     );
     f.render_widget(p, rect);
@@ -829,9 +948,9 @@ fn draw_help(f: &mut Frame, area: Rect) {
         Line::from(vec![
             Span::styled(
                 format!("  {k:<10}"),
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                Style::default().fg(accent()).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(v.to_string(), Style::default().fg(MUTED)),
+            Span::styled(v.to_string(), Style::default().fg(muted())),
         ])
     };
     let lines = vec![
@@ -866,6 +985,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
         kv("J K", "reorder item (Queue / playlist)"),
         kv("H", "recently played      A  set API key"),
         kv("D o", "auto-download show / save to CurlyOS"),
+        kv("Y C T", "stats · settings · cycle theme"),
         kv("scroll", "mouse wheel moves selection"),
         Line::raw(""),
         kv("q", "quit         ? close this"),
@@ -873,10 +993,10 @@ fn draw_help(f: &mut Frame, area: Rect) {
     let p = Paragraph::new(lines).block(
         Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(ACCENT))
+            .border_style(Style::default().fg(accent()))
             .title(Span::styled(
                 " Keyboard ",
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                Style::default().fg(accent()).add_modifier(Modifier::BOLD),
             )),
     );
     f.render_widget(p, rect);

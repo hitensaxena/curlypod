@@ -11,6 +11,15 @@ pub struct Config {
     /// Optional curlyos-core base URL for listening-history ingest (e.g. http://localhost:8643).
     #[serde(default)]
     pub curlyos_url: String,
+    /// Color theme name (see theme.rs).
+    #[serde(default)]
+    pub theme: String,
+    /// Startup volume percent (0 = default 100).
+    #[serde(default)]
+    pub default_volume: f64,
+    /// Whether skip-silence starts enabled.
+    #[serde(default)]
+    pub skip_silence_default: bool,
 }
 
 impl Config {
