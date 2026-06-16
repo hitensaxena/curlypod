@@ -8,6 +8,9 @@ pub struct Config {
     pub pi_key: String,
     #[serde(default)]
     pub pi_secret: String,
+    /// Optional curlyos-core base URL for listening-history ingest (e.g. http://localhost:8643).
+    #[serde(default)]
+    pub curlyos_url: String,
 }
 
 impl Config {
@@ -22,7 +25,21 @@ pub fn dirs() -> ProjectDirs {
 }
 
 pub fn config_path() -> PathBuf {
+    // CURLYPOD_CONFIG_DIR overrides the location (used by self-tests).
+    if let Ok(dir) = std::env::var("CURLYPOD_CONFIG_DIR") {
+        return PathBuf::from(dir).join("config.json");
+    }
     dirs().config_dir().join("config.json")
+}
+
+/// Persist config to disk (used by the in-app API-key setup).
+pub fn save(cfg: &Config) -> std::io::Result<()> {
+    let path = config_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(cfg).unwrap_or_default();
+    std::fs::write(&path, json)
 }
 
 /// Load config, preferring environment variables over the on-disk file so the

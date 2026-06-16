@@ -9,6 +9,7 @@ mod ui;
 use anyhow::Result;
 use app::{App, AppEvent};
 use crossterm::event::{Event, EventStream, KeyEventKind};
+use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -43,6 +44,9 @@ async fn main() -> Result<()> {
     }
     if std::env::args().nth(1).as_deref() == Some("selftest-power") {
         return selftest_power();
+    }
+    if std::env::args().nth(1).as_deref() == Some("selftest-manage") {
+        return selftest_manage();
     }
     if std::env::args().nth(1).as_deref() == Some("selftest-inbox-live") {
         return selftest_inbox_live().await;
@@ -86,14 +90,14 @@ async fn main() -> Result<()> {
     let mut app = App::new(&cfg, tx, player_tx, picker);
 
     let mut out = stdout();
-    execute!(out, EnterAlternateScreen)?;
+    execute!(out, EnterAlternateScreen, EnableMouseCapture)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(out))?;
 
     let res = run(&mut terminal, &mut app, &mut rx).await;
 
     // Restore terminal regardless of outcome.
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    execute!(terminal.backend_mut(), LeaveAlternateScreen, DisableMouseCapture)?;
     terminal.show_cursor()?;
 
     if let Err(e) = res {
@@ -206,6 +210,7 @@ fn isolate_data_dir(tag: &str) {
     let dir = std::env::temp_dir().join(format!("curlypod-selftest-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::env::set_var("CURLYPOD_DATA_DIR", &dir);
+    std::env::set_var("CURLYPOD_CONFIG_DIR", &dir);
 }
 
 fn selftest_ui() -> Result<()> {
@@ -289,6 +294,90 @@ fn selftest_ui() -> Result<()> {
     println!("queue removal ✓");
 
     println!("\nUI SELFTEST PASS");
+    Ok(())
+}
+
+fn selftest_manage() -> Result<()> {
+    use app::{Filter, Modal, View};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use models::Episode;
+    isolate_data_dir("manage");
+
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<AppEvent>();
+    let (ptx, _prx) = tokio::sync::mpsc::unbounded_channel();
+    let cfg = config::Config::default();
+    let mut app = App::new(&cfg, tx, ptx, None);
+    let press = |app: &mut App, c: char| {
+        app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty()));
+    };
+    let ep = |id: i64, t: &str| Episode {
+        id,
+        title: t.into(),
+        description: String::new(),
+        date_published: id,
+        enclosure_url: format!("http://h/{id}.mp3"),
+        duration: 600,
+        image: String::new(),
+        feed_id: 1,
+        feed_title: "F".into(),
+        guid: format!("g{id}"),
+        chapters_url: String::new(),
+    };
+    app.store.queue = vec![ep(1, "One"), ep(2, "Two"), ep(3, "Three")];
+
+    // --- Filter: mark "Two" finished, Unplayed hides it ---
+    press(&mut app, '5'); // Queue
+    assert_eq!(app.view, View::Queue);
+    app.store.toggle_finished(&ep(2, "Two").key());
+    assert_eq!(app.visible_episodes().len(), 3, "All shows 3");
+    press(&mut app, 'f'); // -> Unplayed
+    assert_eq!(app.filter, Filter::Unplayed, "filter cycled");
+    let vis: Vec<_> = app.visible_episodes().iter().map(|e| e.title.clone()).collect();
+    assert_eq!(vis, vec!["One", "Three"], "finished hidden by filter");
+    press(&mut app, 'f'); // -> Downloaded
+    assert_eq!(app.visible_episodes().len(), 0, "none downloaded");
+    press(&mut app, 'f'); // -> All
+    assert_eq!(app.filter, Filter::All);
+    println!("filters ✓");
+
+    // --- Reorder: move top item down ---
+    app.queue_idx = 0;
+    press(&mut app, 'J'); // move "One" down
+    let order: Vec<_> = app.store.queue.iter().map(|e| e.title.clone()).collect();
+    assert_eq!(order, vec!["Two", "One", "Three"], "queue reordered");
+    assert_eq!(app.queue_idx, 1, "selection follows moved item");
+    println!("reorder ✓");
+
+    // --- History: push + resume via modal ---
+    app.store.push_history(&ep(9, "Played Earlier"));
+    press(&mut app, 'H');
+    assert!(matches!(app.modal, Modal::History), "history modal open");
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+    assert!(app.np.is_some(), "resumed from history");
+    assert_eq!(app.np.as_ref().unwrap().episode.title, "Played Earlier");
+    println!("history ✓");
+
+    // --- API-key setup: two-step, writes config ---
+    press(&mut app, 'A');
+    assert!(matches!(app.modal, Modal::ApiKey { .. }), "api-key modal");
+    for c in "MYKEY".chars() { press(&mut app, c); }
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+    for c in "MYSECRET".chars() { press(&mut app, c); }
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+    assert!(app.api.is_some(), "client built after key entry");
+    let saved = config::load();
+    assert_eq!(saved.pi_key, "MYKEY", "key persisted");
+    assert_eq!(saved.pi_secret, "MYSECRET", "secret persisted");
+    println!("api-key setup ✓");
+
+    // --- Mouse scroll moves selection ---
+    use crossterm::event::MouseEventKind;
+    app.queue_idx = 0;
+    app.on_mouse(MouseEventKind::ScrollDown);
+    assert_eq!(app.queue_idx, 1, "scroll moved selection");
+    println!("mouse scroll ✓");
+
+    println!("\nMANAGE SELFTEST PASS");
     Ok(())
 }
 
@@ -539,6 +628,7 @@ async fn run(
                             break;
                         }
                     }
+                    Some(Ok(Event::Mouse(me))) => app.on_mouse(me.kind),
                     Some(Ok(_)) => {}
                     Some(Err(_)) | None => break,
                 }

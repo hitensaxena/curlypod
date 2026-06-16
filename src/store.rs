@@ -50,6 +50,8 @@ pub struct Store {
     /// Remembered playback speed per show (feed_id -> speed).
     pub speeds: HashMap<i64, f64>,
     pub bookmarks: Vec<Bookmark>,
+    /// Recently played episodes, most-recent first.
+    pub history: Vec<Episode>,
     data_dir: PathBuf,
 }
 
@@ -82,6 +84,7 @@ impl Store {
             inbox_seen: parse(&data_dir, "inbox_seen.json").unwrap_or(0),
             speeds: parse(&data_dir, "speeds.json").unwrap_or_default(),
             bookmarks: parse(&data_dir, "bookmarks.json").unwrap_or_default(),
+            history: parse(&data_dir, "history.json").unwrap_or_default(),
             data_dir,
         }
     }
@@ -139,6 +142,34 @@ impl Store {
     pub fn dequeue_key(&mut self, key: &str) {
         self.queue.retain(|e| e.key() != key);
         self.save_queue();
+    }
+
+    /// Move queue item at `idx` by `delta` (-1 up, +1 down). Returns the new index.
+    pub fn move_queue(&mut self, idx: usize, delta: i64) -> usize {
+        let new = move_in_vec(&mut self.queue, idx, delta);
+        self.save_queue();
+        new
+    }
+
+    pub fn move_playlist_item(&mut self, pl: usize, idx: usize, delta: i64) -> usize {
+        if let Some(p) = self.playlists.get_mut(pl) {
+            let new = move_in_vec(&mut p.episodes, idx, delta);
+            self.save_playlists();
+            new
+        } else {
+            idx
+        }
+    }
+
+    // ---- History -------------------------------------------------------
+
+    /// Record an episode as just-played: move it to the front, dedupe, cap at 50.
+    pub fn push_history(&mut self, ep: &Episode) {
+        let key = ep.key();
+        self.history.retain(|e| e.key() != key);
+        self.history.insert(0, ep.clone());
+        self.history.truncate(50);
+        self.write("history.json", &self.history);
     }
 
     // ---- Playlists -----------------------------------------------------
@@ -374,6 +405,14 @@ impl Store {
     pub fn download_path(&self, key: &str) -> Option<&String> {
         self.downloads.get(key).map(|e| &e.path)
     }
+
+    pub fn download_size(&self, key: &str) -> u64 {
+        self.downloads
+            .get(key)
+            .and_then(|e| std::fs::metadata(&e.path).ok())
+            .map(|m| m.len())
+            .unwrap_or(0)
+    }
 }
 
 fn now() -> i64 {
@@ -381,6 +420,18 @@ fn now() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// Move element at `idx` by `delta` within a vec, clamped. Returns new index.
+fn move_in_vec<T>(v: &mut [T], idx: usize, delta: i64) -> usize {
+    if v.is_empty() || idx >= v.len() {
+        return idx;
+    }
+    let target = (idx as i64 + delta).clamp(0, v.len() as i64 - 1) as usize;
+    if target != idx {
+        v.swap(idx, target);
+    }
+    target
 }
 
 fn xml_escape(s: &str) -> String {

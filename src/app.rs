@@ -53,6 +53,31 @@ pub enum Drill {
     Playlist(usize),
 }
 
+/// Episode-list filter, cycled with `f`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Filter {
+    All,
+    Unplayed,
+    Downloaded,
+}
+
+impl Filter {
+    pub fn label(self) -> &'static str {
+        match self {
+            Filter::All => "All",
+            Filter::Unplayed => "Unplayed",
+            Filter::Downloaded => "Downloaded",
+        }
+    }
+    fn next(self) -> Self {
+        match self {
+            Filter::All => Filter::Unplayed,
+            Filter::Unplayed => Filter::Downloaded,
+            Filter::Downloaded => Filter::All,
+        }
+    }
+}
+
 /// Where the currently-playing episode came from — drives n/p and auto-advance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlayContext {
@@ -79,6 +104,10 @@ pub enum Modal {
     Chapters,
     /// Browse / jump to / delete saved bookmarks.
     Bookmarks,
+    /// Browse / resume recently played episodes.
+    History,
+    /// Two-step API-key entry (true once the key is captured and we want the secret).
+    ApiKey { secret_step: bool, key: String },
 }
 
 /// Sleep-timer choices. seconds: 0 = off, -1 = end of episode.
@@ -141,6 +170,7 @@ pub struct App {
     pub api: Option<Arc<api::Client>>,
     pub player_tx: UnboundedSender<PlayerCmd>,
     pub store: Store,
+    pub cfg: Config,
 
     pub view: View,
     pub status: String,
@@ -176,6 +206,7 @@ pub struct App {
     pub sleep_eoe: bool,
     pub volume: f64,
     pub skip_silence: bool,
+    pub filter: Filter,
 
     pub should_quit: bool,
     autosave_tick: u8,
@@ -218,6 +249,7 @@ impl App {
             api,
             player_tx,
             store,
+            cfg: cfg.clone(),
             view: View::Discover,
             status,
             status_ttl: 0,
@@ -243,6 +275,7 @@ impl App {
             sleep_eoe: false,
             volume: 100.0,
             skip_silence: false,
+            filter: Filter::All,
             should_quit: false,
             autosave_tick: 0,
             picker,
@@ -273,7 +306,7 @@ impl App {
         !matches!(self.drill, Drill::None)
     }
 
-    /// Episodes currently shown in the list pane while drilled in.
+    /// Episodes currently shown in the list pane while drilled in (unfiltered).
     pub fn shown_episodes(&self) -> &[Episode] {
         match &self.drill {
             Drill::Podcast(_) => &self.episodes,
@@ -285,6 +318,82 @@ impl App {
                 .unwrap_or(&[]),
             Drill::None => &[],
         }
+    }
+
+    /// True when the current pane shows a list of episodes (filterable).
+    pub fn is_episode_view(&self) -> bool {
+        self.drilled() || matches!(self.view, View::New | View::Queue | View::Downloads)
+    }
+
+    fn raw_episodes(&self) -> Vec<Episode> {
+        if self.drilled() {
+            return self.shown_episodes().to_vec();
+        }
+        match self.view {
+            View::New => self.store.inbox.clone(),
+            View::Queue => self.store.queue.clone(),
+            View::Downloads => self
+                .store
+                .downloaded_episodes()
+                .into_iter()
+                .map(|(e, _)| e)
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The episodes to display/act on for the current view, after applying the filter.
+    pub fn visible_episodes(&self) -> Vec<Episode> {
+        let eps = self.raw_episodes();
+        match self.filter {
+            Filter::All => eps,
+            Filter::Unplayed => eps
+                .into_iter()
+                .filter(|e| {
+                    !self
+                        .store
+                        .progress_for(&e.key())
+                        .map(|p| p.finished)
+                        .unwrap_or(false)
+                })
+                .collect(),
+            Filter::Downloaded => eps
+                .into_iter()
+                .filter(|e| self.store.download_path(&e.key()).is_some())
+                .collect(),
+        }
+    }
+
+    /// Selected index within the current episode view.
+    pub fn ep_idx(&self) -> usize {
+        if self.drilled() {
+            self.episode_idx
+        } else {
+            match self.view {
+                View::New => self.new_idx,
+                View::Queue => self.queue_idx,
+                View::Downloads => self.downloads_idx,
+                _ => 0,
+            }
+        }
+    }
+
+    fn set_ep_idx(&mut self, v: usize) {
+        if self.drilled() {
+            self.episode_idx = v;
+        } else {
+            match self.view {
+                View::New => self.new_idx = v,
+                View::Queue => self.queue_idx = v,
+                View::Downloads => self.downloads_idx = v,
+                _ => {}
+            }
+        }
+    }
+
+    /// The currently selected episode in an episode view (filter-aware).
+    pub fn selected_visible(&self) -> Option<Episode> {
+        self.visible_episodes().get(self.ep_idx()).cloned()
     }
 
     // ---- Background task launchers -------------------------------------
@@ -490,10 +599,10 @@ impl App {
 
     /// Image URL for whatever is currently selected (episode or podcast).
     fn current_image_url(&self) -> String {
-        if self.drilled() {
-            if let Some(ep) = self.shown_episodes().get(self.episode_idx) {
+        if self.is_episode_view() {
+            if let Some(ep) = self.selected_visible() {
                 if !ep.image.is_empty() {
-                    return ep.image.clone();
+                    return ep.image;
                 }
             }
             if let Drill::Podcast(p) = &self.drill {
@@ -502,12 +611,6 @@ impl App {
             return String::new();
         }
         match self.view {
-            View::New => self
-                .store
-                .inbox
-                .get(self.new_idx)
-                .map(|e| e.image.clone())
-                .unwrap_or_default(),
             View::Discover => self
                 .results
                 .get(self.results_idx)
@@ -519,19 +622,7 @@ impl App {
                 .get(self.library_idx)
                 .map(|p| p.image.clone())
                 .unwrap_or_default(),
-            View::Queue => self
-                .store
-                .queue
-                .get(self.queue_idx)
-                .map(|e| e.image.clone())
-                .unwrap_or_default(),
-            View::Downloads => self
-                .store
-                .downloaded_episodes()
-                .get(self.downloads_idx)
-                .map(|(e, _)| e.image.clone())
-                .unwrap_or_default(),
-            View::Playlists => String::new(),
+            _ => String::new(),
         }
     }
 
@@ -597,6 +688,7 @@ impl App {
             position: start,
         });
         self.store.save_last();
+        self.store.push_history(&ep);
 
         self.np = Some(NowPlaying {
             episode: ep,
@@ -872,12 +964,12 @@ impl App {
             return "Enter play · a queue · P playlist · d download · Esc back".into();
         }
         match self.view {
-            View::New => "Enter play · a queue · R refresh · ● = new".into(),
-            View::Discover => "/ search · Tab topics · Enter open · s save".into(),
+            View::New => "Enter play · a queue · f filter · H history · R refresh".into(),
+            View::Discover => "/ search · Tab topics · Enter open · s save · A set key".into(),
             View::Library => "Enter open · s unsubscribe · i import · e export".into(),
-            View::Playlists => "Enter open · c new · x delete".into(),
-            View::Queue => "Enter play · x remove · n/p next/prev".into(),
-            View::Downloads => "Enter play offline · x delete · P playlist".into(),
+            View::Playlists => "Enter open · c new · x delete · J/K reorder inside".into(),
+            View::Queue => "Enter play · x remove · J/K reorder · f filter".into(),
+            View::Downloads => "Enter play offline · x delete · f filter".into(),
         }
     }
 
@@ -1018,6 +1110,19 @@ impl App {
             }
             KeyCode::Char('v') => self.cycle_volume(),
             KeyCode::Char('z') => self.toggle_skip_silence(),
+
+            // Management.
+            KeyCode::Char('f') => self.cycle_filter(),
+            KeyCode::Char('J') => self.move_selected(1),
+            KeyCode::Char('K') => self.move_selected(-1),
+            KeyCode::Char('H') => {
+                self.modal = Modal::History;
+                self.modal_idx = 0;
+            }
+            KeyCode::Char('A') => {
+                self.modal = Modal::ApiKey { secret_step: false, key: String::new() };
+                self.text_input.clear();
+            }
             _ => {}
         }
         false
@@ -1187,6 +1292,52 @@ impl App {
                     _ => {}
                 }
             }
+            Modal::History => {
+                let n = self.store.history.len();
+                match key.code {
+                    KeyCode::Esc => self.modal = Modal::None,
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        self.modal_idx = (self.modal_idx + 1).min(n.saturating_sub(1));
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        self.modal_idx = self.modal_idx.saturating_sub(1);
+                    }
+                    KeyCode::Enter => {
+                        if let Some(ep) = self.store.history.get(self.modal_idx).cloned() {
+                            self.play_episode(ep, PlayContext::None);
+                        }
+                        self.modal = Modal::None;
+                    }
+                    _ => {}
+                }
+            }
+            Modal::ApiKey { secret_step, key: stored_key } => {
+                let secret_step = *secret_step;
+                let stored_key = stored_key.clone();
+                match key.code {
+                    KeyCode::Esc => self.modal = Modal::None,
+                    KeyCode::Backspace => {
+                        self.text_input.pop();
+                    }
+                    KeyCode::Char(c) => self.text_input.push(c),
+                    KeyCode::Enter => {
+                        let value = self.text_input.trim().to_string();
+                        if !secret_step {
+                            // Captured the key; ask for the secret next.
+                            self.modal = Modal::ApiKey { secret_step: true, key: value };
+                            self.text_input.clear();
+                        } else {
+                            self.modal = Modal::None;
+                            if !stored_key.is_empty() && !value.is_empty() {
+                                self.apply_api_keys(stored_key, value);
+                            } else {
+                                self.set_status("API key/secret cannot be empty.");
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
             Modal::None => {}
         }
     }
@@ -1216,51 +1367,46 @@ impl App {
     }
 
     fn active_list(&self) -> (usize, usize) {
-        if self.drilled() {
-            return (self.episode_idx, self.shown_episodes().len());
+        if self.is_episode_view() {
+            return (self.ep_idx(), self.visible_episodes().len());
         }
         match self.view {
-            View::New => (self.new_idx, self.store.inbox.len()),
             View::Discover => (self.results_idx, self.results.len()),
             View::Library => (self.library_idx, self.store.subscriptions.len()),
             View::Playlists => (self.playlists_idx, self.store.playlists.len()),
-            View::Queue => (self.queue_idx, self.store.queue.len()),
-            View::Downloads => (self.downloads_idx, self.store.downloads.len()),
+            _ => (0, 0),
         }
     }
 
     fn set_active_idx(&mut self, v: usize) {
-        if self.drilled() {
-            self.episode_idx = v;
+        if self.is_episode_view() {
+            self.set_ep_idx(v);
             return;
         }
         match self.view {
-            View::New => self.new_idx = v,
             View::Discover => self.results_idx = v,
             View::Library => self.library_idx = v,
             View::Playlists => self.playlists_idx = v,
-            View::Queue => self.queue_idx = v,
-            View::Downloads => self.downloads_idx = v,
+            _ => {}
         }
     }
 
     fn activate_selection(&mut self) {
-        if self.drilled() {
+        if self.is_episode_view() {
             let ctx = match &self.drill {
                 Drill::Playlist(i) => PlayContext::Playlist(*i),
-                _ => PlayContext::None,
+                Drill::Podcast(_) => PlayContext::None,
+                Drill::None => match self.view {
+                    View::Queue => PlayContext::Queue,
+                    _ => PlayContext::None,
+                },
             };
-            if let Some(ep) = self.shown_episodes().get(self.episode_idx).cloned() {
+            if let Some(ep) = self.selected_visible() {
                 self.play_episode(ep, ctx);
             }
             return;
         }
         match self.view {
-            View::New => {
-                if let Some(ep) = self.store.inbox.get(self.new_idx).cloned() {
-                    self.play_episode(ep, PlayContext::None);
-                }
-            }
             View::Discover => {
                 if let Some(p) = self.results.get(self.results_idx).cloned() {
                     self.open_detail(p);
@@ -1276,16 +1422,7 @@ impl App {
                     self.open_playlist(self.playlists_idx);
                 }
             }
-            View::Queue => {
-                if let Some(ep) = self.store.queue.get(self.queue_idx).cloned() {
-                    self.play_episode(ep, PlayContext::Queue);
-                }
-            }
-            View::Downloads => {
-                if let Some((ep, _)) = self.store.downloaded_episodes().get(self.downloads_idx).cloned() {
-                    self.play_episode(ep, PlayContext::None);
-                }
-            }
+            _ => {}
         }
     }
 
@@ -1301,19 +1438,10 @@ impl App {
     }
 
     fn selected_episode(&self) -> Option<Episode> {
-        if self.drilled() {
-            return self.shown_episodes().get(self.episode_idx).cloned();
+        if self.is_episode_view() {
+            return self.selected_visible();
         }
-        match self.view {
-            View::New => self.store.inbox.get(self.new_idx).cloned(),
-            View::Queue => self.store.queue.get(self.queue_idx).cloned(),
-            View::Downloads => self
-                .store
-                .downloaded_episodes()
-                .get(self.downloads_idx)
-                .map(|(e, _)| e.clone()),
-            _ => None,
-        }
+        None
     }
 
     fn toggle_subscribe_selected(&mut self) {
@@ -1368,29 +1496,27 @@ impl App {
         }
         // Inside a playlist: remove this episode from it.
         if let Drill::Playlist(i) = self.drill {
-            if let Some(ep) = self.shown_episodes().get(self.episode_idx).cloned() {
+            if let Some(ep) = self.selected_visible() {
                 self.store.remove_from_playlist(i, &ep.key());
-                self.episode_idx = self
-                    .episode_idx
-                    .min(self.shown_episodes().len().saturating_sub(1));
+                self.clamp_ep_idx();
                 self.set_status("Removed from playlist.");
             }
             return;
         }
         // Queue: remove from queue.
         if self.view == View::Queue && !self.drilled() {
-            if let Some(ep) = self.store.queue.get(self.queue_idx).cloned() {
+            if let Some(ep) = self.selected_visible() {
                 self.store.dequeue_key(&ep.key());
-                self.queue_idx = self.queue_idx.min(self.store.queue.len().saturating_sub(1));
+                self.clamp_ep_idx();
                 self.set_status("Removed from queue.");
             }
             return;
         }
         // Downloads: delete the file.
         if self.view == View::Downloads && !self.drilled() {
-            if let Some((ep, _)) = self.store.downloaded_episodes().get(self.downloads_idx).cloned() {
+            if let Some(ep) = self.selected_visible() {
                 self.store.delete_download(&ep.key());
-                self.downloads_idx = self.downloads_idx.min(self.store.downloads.len().saturating_sub(1));
+                self.clamp_ep_idx();
                 self.set_status("Deleted download.");
             }
             return;
@@ -1399,6 +1525,68 @@ impl App {
         if let Some(ep) = self.selected_episode() {
             self.store.toggle_finished(&ep.key());
             self.set_status("Toggled played/unplayed.");
+        }
+    }
+
+    fn clamp_ep_idx(&mut self) {
+        let len = self.visible_episodes().len();
+        let idx = self.ep_idx().min(len.saturating_sub(1));
+        self.set_ep_idx(idx);
+    }
+
+    fn cycle_filter(&mut self) {
+        if !self.is_episode_view() {
+            self.set_status("Filter applies to episode lists.");
+            return;
+        }
+        self.filter = self.filter.next();
+        self.clamp_ep_idx();
+        self.set_status(format!("Filter: {}", self.filter.label()));
+    }
+
+    fn move_selected(&mut self, delta: i64) {
+        if self.filter != Filter::All {
+            self.set_status("Clear the filter (f) to reorder.");
+            return;
+        }
+        if let Drill::Playlist(i) = self.drill {
+            let new = self.store.move_playlist_item(i, self.episode_idx, delta);
+            self.episode_idx = new;
+            self.set_status("Reordered playlist.");
+        } else if self.view == View::Queue && !self.drilled() {
+            let new = self.store.move_queue(self.queue_idx, delta);
+            self.queue_idx = new;
+            self.set_status("Reordered queue.");
+        } else {
+            self.set_status("Reorder works in Queue or inside a playlist.");
+        }
+    }
+
+    fn apply_api_keys(&mut self, key: String, secret: String) {
+        self.cfg.pi_key = key.clone();
+        self.cfg.pi_secret = secret.clone();
+        match crate::config::save(&self.cfg) {
+            Ok(_) => {
+                self.api = Some(Arc::new(api::Client::new(key, secret)));
+                self.set_status("API key saved — search is live now.");
+                self.load_topic(0);
+                if !self.store.subscriptions.is_empty() {
+                    self.refresh_inbox(true);
+                }
+            }
+            Err(e) => self.set_status(format!("Couldn't save config: {e}")),
+        }
+    }
+
+    pub fn on_mouse(&mut self, kind: crossterm::event::MouseEventKind) {
+        use crossterm::event::MouseEventKind;
+        if !matches!(self.modal, Modal::None) || self.searching {
+            return;
+        }
+        match kind {
+            MouseEventKind::ScrollDown => self.move_selection(1),
+            MouseEventKind::ScrollUp => self.move_selection(-1),
+            _ => {}
         }
     }
 

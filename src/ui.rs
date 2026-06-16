@@ -168,21 +168,37 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_list(f: &mut Frame, app: &App, area: Rect) {
-    let (title, items, selected): (String, Vec<ListItem>, usize) = if app.drilled() {
-        let eps = app.shown_episodes();
-        let items = eps.iter().map(|e| episode_item(app, e)).collect();
-        (format!("Episodes ({})", eps.len()), items, app.episode_idx)
+    let (title, items, selected): (String, Vec<ListItem>, usize) = if app.is_episode_view() {
+        let eps = app.visible_episodes();
+        let sel = app.ep_idx();
+        let base = if app.drilled() {
+            "Episodes"
+        } else {
+            match app.view {
+                View::New => "New Episodes",
+                View::Queue => "Queue",
+                View::Downloads => "Downloads",
+                _ => "Episodes",
+            }
+        };
+        let items: Vec<ListItem> = eps
+            .iter()
+            .enumerate()
+            .map(|(i, e)| match (app.drilled(), app.view) {
+                (false, View::New) => inbox_item(app, e),
+                (false, View::Queue) => queue_item(i, e),
+                (false, View::Downloads) => download_item(app, e),
+                _ => episode_item(app, e),
+            })
+            .collect();
+        let title = if app.filter == crate::app::Filter::All {
+            format!("{base} ({})", eps.len())
+        } else {
+            format!("{base} ({}) · {}", eps.len(), app.filter.label())
+        };
+        (title, items, sel)
     } else {
         match app.view {
-            View::New => {
-                let items: Vec<ListItem> =
-                    app.store.inbox.iter().map(|e| inbox_item(app, e)).collect();
-                (
-                    format!("New Episodes ({})", app.store.inbox.len()),
-                    items,
-                    app.new_idx,
-                )
-            }
             View::Discover => {
                 let items = app.results.iter().map(|p| podcast_item(app, p)).collect();
                 (
@@ -229,52 +245,8 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect) {
                     app.playlists_idx,
                 )
             }
-            View::Queue => {
-                let items: Vec<ListItem> = app
-                    .store
-                    .queue
-                    .iter()
-                    .enumerate()
-                    .map(|(i, e)| {
-                        ListItem::new(Line::from(vec![
-                            Span::styled(format!(" {}. ", i + 1), Style::default().fg(ACCENT)),
-                            Span::styled(
-                                truncate(&e.title, 42),
-                                Style::default().fg(Color::White),
-                            ),
-                            Span::styled(
-                                format!("  · {}", truncate(&e.feed_title, 20)),
-                                Style::default().fg(DIM),
-                            ),
-                        ]))
-                    })
-                    .collect();
-                (
-                    format!("Queue ({})", app.store.queue.len()),
-                    items,
-                    app.queue_idx,
-                )
-            }
-            View::Downloads => {
-                let dls = app.store.downloaded_episodes();
-                let items: Vec<ListItem> = dls
-                    .iter()
-                    .map(|(e, size)| {
-                        ListItem::new(Line::from(vec![
-                            Span::styled("⬇ ", Style::default().fg(Color::Green)),
-                            Span::styled(
-                                truncate(&e.title, 40),
-                                Style::default().fg(Color::White),
-                            ),
-                            Span::styled(
-                                format!("  {}", fmt_size(*size)),
-                                Style::default().fg(DIM),
-                            ),
-                        ]))
-                    })
-                    .collect();
-                (format!("Downloads ({})", dls.len()), items, app.downloads_idx)
-            }
+            // New / Queue / Downloads / drill are handled above via is_episode_view().
+            _ => (String::new(), Vec::new(), 0),
         }
     };
 
@@ -307,7 +279,7 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect) {
     f.render_stateful_widget(list, area, &mut state);
 }
 
-fn episode_item<'a>(app: &App, e: &'a crate::models::Episode) -> ListItem<'a> {
+fn episode_item(app: &App, e: &crate::models::Episode) -> ListItem<'static> {
     let key = e.key();
     let prog = app.store.progress_for(&key);
     let marker = match prog {
@@ -334,7 +306,27 @@ fn episode_item<'a>(app: &App, e: &'a crate::models::Episode) -> ListItem<'a> {
     ]))
 }
 
-fn inbox_item<'a>(app: &App, e: &'a crate::models::Episode) -> ListItem<'a> {
+fn queue_item(i: usize, e: &crate::models::Episode) -> ListItem<'static> {
+    ListItem::new(Line::from(vec![
+        Span::styled(format!(" {}. ", i + 1), Style::default().fg(ACCENT)),
+        Span::styled(truncate(&e.title, 42), Style::default().fg(Color::White)),
+        Span::styled(
+            format!("  · {}", truncate(&e.feed_title, 20)),
+            Style::default().fg(DIM),
+        ),
+    ]))
+}
+
+fn download_item(app: &App, e: &crate::models::Episode) -> ListItem<'static> {
+    let size = app.store.download_size(&e.key());
+    ListItem::new(Line::from(vec![
+        Span::styled("⬇ ", Style::default().fg(Color::Green)),
+        Span::styled(truncate(&e.title, 40), Style::default().fg(Color::White)),
+        Span::styled(format!("  {}", fmt_size(size)), Style::default().fg(DIM)),
+    ]))
+}
+
+fn inbox_item(app: &App, e: &crate::models::Episode) -> ListItem<'static> {
     let key = e.key();
     let dot = if app.store.is_new(e) {
         Span::styled("● ", Style::default().fg(ACCENT))
@@ -379,10 +371,10 @@ fn podcast_item<'a>(app: &App, p: &'a crate::models::Podcast) -> ListItem<'a> {
 fn draw_info_text(f: &mut Frame, app: &App, area: Rect) {
     let mut lines: Vec<Line> = Vec::new();
 
-    let ep = if app.drilled() {
-        app.shown_episodes().get(app.episode_idx).cloned()
+    let ep = if app.is_episode_view() {
+        app.selected_visible()
     } else {
-        info_episode(app)
+        None
     };
 
     if let Some(e) = ep {
@@ -579,7 +571,59 @@ fn draw_modal(f: &mut Frame, app: &App, area: Rect) {
         Modal::SleepTimer => draw_sleep_timer(f, app, area),
         Modal::Chapters => draw_chapters(f, app, area),
         Modal::Bookmarks => draw_bookmarks(f, app, area),
+        Modal::History => draw_history(f, app, area),
+        Modal::ApiKey { secret_step, .. } => {
+            let title = if *secret_step {
+                " API setup — paste SECRET (Enter) "
+            } else {
+                " API setup — paste KEY (Enter), then secret "
+            };
+            draw_text_prompt(f, app, area, title);
+        }
     }
+}
+
+fn draw_history(f: &mut Frame, app: &App, area: Rect) {
+    if app.store.history.is_empty() {
+        let rect = centered(area, 50, 3);
+        f.render_widget(Clear, rect);
+        f.render_widget(
+            Paragraph::new(Line::styled(
+                "  Nothing played yet.",
+                Style::default().fg(DIM),
+            ))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(ACCENT))
+                    .title(" Recently played "),
+            ),
+            rect,
+        );
+        return;
+    }
+    let items: Vec<ListItem> = app
+        .store
+        .history
+        .iter()
+        .map(|e| {
+            let resume = app
+                .store
+                .progress_for(&e.key())
+                .filter(|p| !p.finished && p.position > 30.0)
+                .map(|p| format!("  ◔ {}", fmt_time(p.position)))
+                .unwrap_or_default();
+            ListItem::new(Line::from(vec![
+                Span::styled("↺ ", Style::default().fg(ACCENT)),
+                Span::styled(truncate(&e.title, 42), Style::default().fg(Color::White)),
+                Span::styled(
+                    format!("  · {}{}", truncate(&e.feed_title, 18), resume),
+                    Style::default().fg(DIM),
+                ),
+            ]))
+        })
+        .collect();
+    modal_list(f, area, " Recently played (Enter to resume) ", items, app.modal_idx, 70);
 }
 
 fn modal_list(f: &mut Frame, area: Rect, title: &str, items: Vec<ListItem>, sel: usize, w: u16) {
@@ -812,6 +856,11 @@ fn draw_help(f: &mut Frame, area: Rect) {
         kv("b B", "bookmark here / browse bookmarks"),
         kv("v z", "volume boost / skip-silence"),
         Line::raw(""),
+        kv("f", "filter list (all/unplayed/downloaded)"),
+        kv("J K", "reorder item (Queue / playlist)"),
+        kv("H", "recently played      A  set API key"),
+        kv("scroll", "mouse wheel moves selection"),
+        Line::raw(""),
         kv("q", "quit         ? close this"),
     ];
     let p = Paragraph::new(lines).block(
@@ -827,19 +876,6 @@ fn draw_help(f: &mut Frame, area: Rect) {
 }
 
 // ---- helpers -----------------------------------------------------------
-
-fn info_episode(app: &App) -> Option<crate::models::Episode> {
-    match app.view {
-        View::New => app.store.inbox.get(app.new_idx).cloned(),
-        View::Queue => app.store.queue.get(app.queue_idx).cloned(),
-        View::Downloads => app
-            .store
-            .downloaded_episodes()
-            .get(app.downloads_idx)
-            .map(|(e, _)| e.clone()),
-        _ => None,
-    }
-}
 
 fn info_podcast(app: &App) -> Option<crate::models::Podcast> {
     if let Drill::Podcast(p) = &app.drill {

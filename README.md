@@ -33,6 +33,12 @@ chapter navigation are rock solid.
 - **Per-show speed memory** — your speed for each show is remembered and
   re-applied automatically next time.
 - **Volume boost** (`v`, up to 200%) and **skip-silence** (`z`, mpv filter).
+- **Filters** — `f` cycles a list between All / Unplayed / Downloaded.
+- **Reorder** — `J`/`K` move the selected item down/up in the Queue or a playlist.
+- **History** — `H` shows recently played; Enter resumes any of them.
+- **In-app setup** — `A` enters your Podcast Index key/secret (no file editing);
+  search goes live immediately.
+- **Mouse** — scroll wheel moves the selection.
 - **Resume last playback** — every episode remembers its position; press `r` to
   jump back into the last thing you were listening to.
 - **Queue** — line up episodes; auto-advances to the next when one ends.
@@ -112,6 +118,10 @@ curlypod
 | `g` | jump to a chapter |
 | `b` `B` | bookmark here / browse bookmarks |
 | `v` `z` | volume boost / skip-silence |
+| `f` | cycle filter (all / unplayed / downloaded) |
+| `J` `K` | reorder selected item down / up (Queue or playlist) |
+| `H` | recently played (resume) |
+| `A` | enter Podcast Index key/secret in-app |
 | `m` | mute |
 | `?` | help overlay |
 | `q` | quit |
