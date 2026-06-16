@@ -1,0 +1,102 @@
+# curlypod 🎧
+
+A fast terminal podcast player. Discover shows by topic (AI, Design, Psychology,
+Philosophy, Spirituality, …), save the ones you like, and listen right inside the
+terminal — with play/pause, seek, chapters, variable speed, a play queue, offline
+downloads, and **resume-where-you-left-off** for every episode.
+
+Built with Rust + [ratatui](https://ratatui.rs). Audio is driven by
+[`mpv`](https://mpv.io) over its JSON IPC socket, so streaming, seeking, and
+chapter navigation are rock solid.
+
+## Features
+
+- **Discover** — one-key topic browsing (Trending, AI, Design, Psychology,
+  Philosophy, Spirituality, Technology, Science, Health, Business, History) plus
+  free-text search across the whole Podcast Index.
+- **Library** — save/subscribe to shows; they persist across sessions.
+- **Player** — play / pause, seek ±15/30s, previous / next **chapter**, variable
+  speed (0.5–3×), mute.
+- **Resume last playback** — every episode remembers its position; press `r` to
+  jump back into the last thing you were listening to.
+- **Queue** — line up episodes; auto-advances to the next when one ends.
+- **Offline** — download an episode and it plays from disk automatically.
+- **Played/unplayed tracking** — finished episodes are marked; toggle with `x`.
+
+## Requirements
+
+- **mpv** — `brew install mpv` (macOS) or your distro's package manager.
+- **A free Podcast Index API key** — register at
+  <https://api.podcastindex.org/signup> (takes ~1 minute). You'll get a *key* and
+  a *secret*.
+
+## Setup
+
+Provide your Podcast Index credentials either way:
+
+**Option A — config file** (`~/.config/curlypod/config.json` on Linux,
+`~/Library/Application Support/curlypod/config.json` on macOS):
+
+```json
+{
+  "pi_key": "YOUR_KEY",
+  "pi_secret": "YOUR_SECRET"
+}
+```
+
+**Option B — environment variables:**
+
+```sh
+export CURLYPOD_PI_KEY=YOUR_KEY
+export CURLYPOD_PI_SECRET=YOUR_SECRET
+```
+
+Without a key the app still runs — your Library, Queue, downloads, and playback
+all work — but Discover/search need the key.
+
+## Run
+
+```sh
+cargo run --release
+# or install it on your PATH:
+cargo install --path .
+curlypod
+```
+
+## Keys
+
+| Key | Action |
+|-----|--------|
+| `1` `2` `3` | Discover · Library · Queue |
+| `Tab` | cycle Discover topics |
+| `/` | search podcasts |
+| `↑ ↓` / `j k` | move selection |
+| `Enter` | open podcast / play episode |
+| `Esc` | back from a podcast's episode list |
+| `s` | save / unsubscribe a podcast |
+| `a` | add episode to queue |
+| `d` | download episode for offline |
+| `x` | mark played / remove from queue |
+| `r` | resume last played |
+| `Space` | play / pause |
+| `← →` / `h l` | seek −15s / +30s |
+| `[` `]` | previous / next chapter |
+| `n` `p` | next / previous in queue |
+| `-` `=` | speed down / up |
+| `m` | mute |
+| `?` | help overlay |
+| `q` | quit |
+
+## Where data lives
+
+- Config: `~/.config/curlypod/config.json`
+- State (subscriptions, queue, progress, downloads): the platform data dir, e.g.
+  `~/Library/Application Support/curlypod/` on macOS or
+  `~/.local/share/curlypod/` on Linux.
+
+## Troubleshooting
+
+- **"could not connect to mpv IPC socket"** — make sure `mpv` is installed and on
+  your `PATH` (`which mpv`).
+- **Search returns an auth error** — double-check your key/secret; the request is
+  signed with `SHA1(key + secret + unix_time)`.
