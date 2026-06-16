@@ -1,4 +1,6 @@
-use crate::app::{fmt_size, fmt_time, truncate, App, Drill, Modal, View, TOPICS};
+use crate::app::{
+    fmt_size, fmt_time, truncate, App, Drill, Modal, View, SLEEP_OPTIONS, TOPICS,
+};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -526,11 +528,28 @@ fn draw_player(f: &mut Frame, app: &App, area: Rect) {
         format!("{:.1}×", np.speed),
         Style::default().fg(MUTED),
     ));
+    if (app.volume - 100.0).abs() > 0.1 {
+        controls.push(Span::styled(
+            format!("  🔊{}%", app.volume as i64),
+            Style::default().fg(ACCENT),
+        ));
+    }
+    if app.skip_silence {
+        controls.push(Span::styled("  ✂silence", Style::default().fg(ACCENT)));
+    }
     if np.muted {
         controls.push(Span::styled("  🔇", Style::default().fg(Color::Red)));
     }
+    if let Some(rem) = app.sleep_remaining {
+        controls.push(Span::styled(
+            format!("  💤{}", fmt_time(rem)),
+            Style::default().fg(ACCENT),
+        ));
+    } else if app.sleep_eoe {
+        controls.push(Span::styled("  💤eoe", Style::default().fg(ACCENT)));
+    }
     controls.push(Span::styled(
-        "   Space ⏯  ←/→ seek  [ ] chapter  n/p skip",
+        "   t sleep  g chapters  b bookmark",
         Style::default().fg(DIM),
     ));
     f.render_widget(Paragraph::new(Line::from(controls)), rows[2]);
@@ -557,7 +576,122 @@ fn draw_modal(f: &mut Frame, app: &App, area: Rect) {
         Modal::OpmlExport => {
             draw_text_prompt(f, app, area, " Export OPML — path (Enter to export) ")
         }
+        Modal::SleepTimer => draw_sleep_timer(f, app, area),
+        Modal::Chapters => draw_chapters(f, app, area),
+        Modal::Bookmarks => draw_bookmarks(f, app, area),
     }
+}
+
+fn modal_list(f: &mut Frame, area: Rect, title: &str, items: Vec<ListItem>, sel: usize, w: u16) {
+    let h = (items.len() as u16 + 2).min(area.height.saturating_sub(2)).max(3);
+    let rect = centered(area, w, h);
+    f.render_widget(Clear, rect);
+    let list = List::new(items)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(ACCENT))
+                .title(Span::styled(
+                    title.to_string(),
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                )),
+        )
+        .highlight_style(
+            Style::default()
+                .bg(Color::Rgb(0x2a, 0x2a, 0x2a))
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("▌ ");
+    let mut state = ListState::default();
+    state.select(Some(sel));
+    f.render_stateful_widget(list, rect, &mut state);
+}
+
+fn draw_sleep_timer(f: &mut Frame, app: &App, area: Rect) {
+    let items: Vec<ListItem> = SLEEP_OPTIONS
+        .iter()
+        .map(|(label, secs)| {
+            let active = match secs {
+                -1 => app.sleep_eoe,
+                0 => app.sleep_remaining.is_none() && !app.sleep_eoe,
+                _ => false,
+            };
+            let mark = if active { "● " } else { "  " };
+            ListItem::new(Line::styled(
+                format!("{mark}{label}"),
+                Style::default().fg(if active { ACCENT } else { Color::White }),
+            ))
+        })
+        .collect();
+    modal_list(f, area, " Sleep timer ", items, app.modal_idx, 40);
+}
+
+fn draw_chapters(f: &mut Frame, app: &App, area: Rect) {
+    let Some(np) = &app.np else { return };
+    let cur = np.current_chapter().map(|(i, _)| i);
+    let items: Vec<ListItem> = np
+        .chapters
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let here = Some(i) == cur;
+            ListItem::new(Line::from(vec![
+                Span::styled(
+                    format!("{:>8}  ", fmt_time(c.start)),
+                    Style::default().fg(if here { ACCENT } else { DIM }),
+                ),
+                Span::styled(
+                    truncate(&c.title, 44),
+                    Style::default().fg(if here { ACCENT } else { Color::White }),
+                ),
+            ]))
+        })
+        .collect();
+    modal_list(f, area, " Chapters (Enter to jump) ", items, app.modal_idx, 64);
+}
+
+fn draw_bookmarks(f: &mut Frame, app: &App, area: Rect) {
+    if app.store.bookmarks.is_empty() {
+        let rect = centered(area, 50, 3);
+        f.render_widget(Clear, rect);
+        f.render_widget(
+            Paragraph::new(Line::styled(
+                "  No bookmarks yet — press b while playing.",
+                Style::default().fg(DIM),
+            ))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(ACCENT))
+                    .title(" Bookmarks "),
+            ),
+            rect,
+        );
+        return;
+    }
+    let items: Vec<ListItem> = app
+        .store
+        .bookmarks
+        .iter()
+        .map(|b| {
+            ListItem::new(Line::from(vec![
+                Span::styled("🔖 ", Style::default().fg(ACCENT)),
+                Span::styled(truncate(&b.episode.title, 40), Style::default().fg(Color::White)),
+                Span::styled(
+                    format!("  @ {}  · {}", fmt_time(b.position), truncate(&b.episode.feed_title, 18)),
+                    Style::default().fg(DIM),
+                ),
+            ]))
+        })
+        .collect();
+    modal_list(
+        f,
+        area,
+        " Bookmarks (Enter jump · x delete) ",
+        items,
+        app.modal_idx,
+        70,
+    );
 }
 
 fn centered(area: Rect, w: u16, h: u16) -> Rect {
@@ -672,7 +806,11 @@ fn draw_help(f: &mut Frame, area: Rect) {
         kv("← →", "seek −15s / +30s"),
         kv("[ ]", "previous / next chapter"),
         kv("n p", "next / previous in context"),
-        kv("- =", "speed down / up    m  mute"),
+        kv("- =", "speed down / up (saved per show)"),
+        kv("t", "sleep timer        m  mute"),
+        kv("g", "jump to chapter"),
+        kv("b B", "bookmark here / browse bookmarks"),
+        kv("v z", "volume boost / skip-silence"),
         Line::raw(""),
         kv("q", "quit         ? close this"),
     ];

@@ -41,6 +41,9 @@ async fn main() -> Result<()> {
     if std::env::args().nth(1).as_deref() == Some("selftest-inbox") {
         return selftest_inbox();
     }
+    if std::env::args().nth(1).as_deref() == Some("selftest-power") {
+        return selftest_power();
+    }
     if std::env::args().nth(1).as_deref() == Some("selftest-inbox-live") {
         return selftest_inbox_live().await;
     }
@@ -286,6 +289,71 @@ fn selftest_ui() -> Result<()> {
     println!("queue removal ✓");
 
     println!("\nUI SELFTEST PASS");
+    Ok(())
+}
+
+fn selftest_power() -> Result<()> {
+    use app::Modal;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use models::Episode;
+    isolate_data_dir("power");
+
+    // --- Store: per-show speed memory + bookmarks ---
+    let mut s = store::Store::load();
+    s.set_speed(10, 1.5);
+    assert_eq!(s.speed_for(10), 1.5, "speed remembered");
+    assert_eq!(s.speed_for(99), 1.0, "default speed is 1.0");
+    s.set_speed(10, 1.0);
+    assert_eq!(s.speed_for(10), 1.0, "speed reset clears entry");
+    assert!(!s.speeds.contains_key(&10), "1.0 not stored");
+    println!("per-show speed memory ✓");
+
+    let ep = Episode {
+        id: 1,
+        title: "Deep Episode".into(),
+        description: String::new(),
+        date_published: 0,
+        enclosure_url: "http://h/1.mp3".into(),
+        duration: 3600,
+        image: String::new(),
+        feed_id: 7,
+        feed_title: "Show".into(),
+        guid: "g1".into(),
+        chapters_url: String::new(),
+    };
+    s.add_bookmark(&ep, 123.0);
+    assert_eq!(s.bookmarks.len(), 1, "bookmark added");
+    assert_eq!(s.bookmarks[0].position, 123.0, "bookmark position");
+    s.remove_bookmark(0);
+    assert!(s.bookmarks.is_empty(), "bookmark removed");
+    println!("bookmarks store ✓");
+
+    // --- App: key-driven sleep / volume / skip-silence ---
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<AppEvent>();
+    let (ptx, _prx) = tokio::sync::mpsc::unbounded_channel();
+    let cfg = config::Config::default();
+    let mut app = App::new(&cfg, tx, ptx, None);
+    let press = |app: &mut App, c: char| {
+        app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty()));
+    };
+
+    press(&mut app, 't');
+    assert!(matches!(app.modal, Modal::SleepTimer), "sleep modal open");
+    press(&mut app, 'j'); // -> 15 min
+    press(&mut app, 'j'); // -> 30 min
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+    assert_eq!(app.sleep_remaining, Some(1800.0), "30-min sleep set");
+    println!("sleep timer ✓");
+
+    press(&mut app, 'v');
+    assert_eq!(app.volume, 125.0, "volume cycled to 125");
+    press(&mut app, 'z');
+    assert!(app.skip_silence, "skip-silence toggled on");
+    press(&mut app, 'z');
+    assert!(!app.skip_silence, "skip-silence toggled off");
+    println!("volume + skip-silence ✓");
+
+    println!("\nPOWER SELFTEST PASS");
     Ok(())
 }
 

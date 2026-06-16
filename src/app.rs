@@ -73,7 +73,29 @@ pub enum Modal {
     OpmlImport,
     /// Path entry to export subscriptions to an OPML file.
     OpmlExport,
+    /// Pick a sleep-timer duration.
+    SleepTimer,
+    /// Jump to a chapter of the current episode.
+    Chapters,
+    /// Browse / jump to / delete saved bookmarks.
+    Bookmarks,
 }
+
+/// Sleep-timer choices. seconds: 0 = off, -1 = end of episode.
+pub const SLEEP_OPTIONS: &[(&str, i64)] = &[
+    ("Off", 0),
+    ("15 minutes", 900),
+    ("30 minutes", 1800),
+    ("45 minutes", 2700),
+    ("60 minutes", 3600),
+    ("End of episode", -1),
+];
+
+pub const VOLUME_LEVELS: &[f64] = &[100.0, 125.0, 150.0, 200.0];
+
+/// mpv audio filter that removes near-silent passages.
+const SKIP_SILENCE_AF: &str =
+    "lavfi=[silenceremove=stop_periods=-1:stop_duration=0.5:stop_threshold=-40dB:detection=peak]";
 
 /// Messages from background tasks (network, player) into the main loop.
 pub enum AppEvent {
@@ -149,6 +171,12 @@ pub struct App {
     pub modal_idx: usize,
     pub text_input: String,
 
+    // Playback power-features
+    pub sleep_remaining: Option<f64>,
+    pub sleep_eoe: bool,
+    pub volume: f64,
+    pub skip_silence: bool,
+
     pub should_quit: bool,
     autosave_tick: u8,
 
@@ -211,6 +239,10 @@ impl App {
             modal: Modal::None,
             modal_idx: 0,
             text_input: String::new(),
+            sleep_remaining: None,
+            sleep_eoe: false,
+            volume: 100.0,
+            skip_silence: false,
             should_quit: false,
             autosave_tick: 0,
             picker,
@@ -521,13 +553,18 @@ impl App {
     // ---- Playback ------------------------------------------------------
 
     fn play_episode(&mut self, ep: Episode, context: PlayContext) {
+        self.start_playback(ep, context, None);
+    }
+
+    fn start_playback(&mut self, ep: Episode, context: PlayContext, start_override: Option<f64>) {
         let key = ep.key();
-        let mut start = 0.0;
-        if let Some(p) = self.store.progress_for(&key) {
-            if !p.finished && p.position > 30.0 {
-                start = p.position;
-            }
-        }
+        let start = start_override.unwrap_or_else(|| {
+            self.store
+                .progress_for(&key)
+                .filter(|p| !p.finished && p.position > 30.0)
+                .map(|p| p.position)
+                .unwrap_or(0.0)
+        });
         let source = self
             .store
             .download_path(&key)
@@ -540,6 +577,14 @@ impl App {
             start,
             paused: false,
         });
+
+        // Apply remembered per-show speed, current volume, and silence filter.
+        let speed = self.store.speed_for(ep.feed_id);
+        let _ = self.player_tx.send(PlayerCmd::SetSpeed(speed));
+        let _ = self.player_tx.send(PlayerCmd::SetVolume(self.volume));
+        let _ = self.player_tx.send(PlayerCmd::SetAf(
+            if self.skip_silence { SKIP_SILENCE_AF.into() } else { String::new() },
+        ));
 
         self.set_status(if start > 1.0 {
             format!("Resuming “{}” at {}", truncate(&ep.title, 32), fmt_time(start))
@@ -558,7 +603,7 @@ impl App {
             position: start,
             duration: 0.0,
             paused: false,
-            speed: 1.0,
+            speed,
             muted: false,
             chapters: Vec::new(),
             context,
@@ -618,6 +663,14 @@ impl App {
         let ctx = np.context;
         let key = np.episode.key();
         self.store.mark_finished(&key);
+
+        // "Sleep at end of episode" stops here instead of advancing.
+        if self.sleep_eoe {
+            self.sleep_eoe = false;
+            self.np = None;
+            self.set_status("Sleep timer: stopped at end of episode 💤");
+            return;
+        }
 
         match ctx {
             PlayContext::Queue | PlayContext::None => {
@@ -767,6 +820,25 @@ impl App {
             self.status_ttl -= 1;
             if self.status_ttl == 0 {
                 self.status = self.idle_status();
+            }
+        }
+
+        // Sleep timer: count down only while actually playing.
+        if let Some(rem) = self.sleep_remaining {
+            let playing = self.np.as_ref().map(|n| !n.paused).unwrap_or(false);
+            if playing {
+                let rem = rem - 0.25;
+                if rem <= 0.0 {
+                    self.sleep_remaining = None;
+                    if let Some(np) = &self.np {
+                        if !np.paused {
+                            let _ = self.player_tx.send(PlayerCmd::TogglePause);
+                        }
+                    }
+                    self.set_status("Sleep timer ended — paused 💤");
+                } else {
+                    self.sleep_remaining = Some(rem);
+                }
             }
         }
 
@@ -921,6 +993,31 @@ impl App {
                     let _ = self.player_tx.send(PlayerCmd::ToggleMute);
                 }
             }
+
+            // Power-features.
+            KeyCode::Char('t') => {
+                self.modal = Modal::SleepTimer;
+                self.modal_idx = 0;
+            }
+            KeyCode::Char('g') => {
+                if self.np.as_ref().map(|n| !n.chapters.is_empty()).unwrap_or(false) {
+                    self.modal = Modal::Chapters;
+                    self.modal_idx = self
+                        .np
+                        .as_ref()
+                        .and_then(|n| n.current_chapter().map(|(i, _)| i))
+                        .unwrap_or(0);
+                } else {
+                    self.set_status("No chapters for this episode.");
+                }
+            }
+            KeyCode::Char('b') => self.add_bookmark(),
+            KeyCode::Char('B') => {
+                self.modal = Modal::Bookmarks;
+                self.modal_idx = 0;
+            }
+            KeyCode::Char('v') => self.cycle_volume(),
+            KeyCode::Char('z') => self.toggle_skip_silence(),
             _ => {}
         }
         false
@@ -1019,6 +1116,73 @@ impl App {
                                 self.export_opml(path);
                             }
                         }
+                    }
+                    _ => {}
+                }
+            }
+            Modal::SleepTimer => match key.code {
+                KeyCode::Esc => self.modal = Modal::None,
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.modal_idx = (self.modal_idx + 1).min(SLEEP_OPTIONS.len() - 1);
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.modal_idx = self.modal_idx.saturating_sub(1);
+                }
+                KeyCode::Enter => {
+                    let secs = SLEEP_OPTIONS[self.modal_idx].1;
+                    self.apply_sleep_choice(secs);
+                    self.modal = Modal::None;
+                }
+                _ => {}
+            },
+            Modal::Chapters => {
+                let n = self.np.as_ref().map(|n| n.chapters.len()).unwrap_or(0);
+                match key.code {
+                    KeyCode::Esc => self.modal = Modal::None,
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        self.modal_idx = (self.modal_idx + 1).min(n.saturating_sub(1));
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        self.modal_idx = self.modal_idx.saturating_sub(1);
+                    }
+                    KeyCode::Enter => {
+                        if let Some(np) = &self.np {
+                            if let Some(ch) = np.chapters.get(self.modal_idx) {
+                                let start = ch.start;
+                                let title = ch.title.clone();
+                                let _ = self.player_tx.send(PlayerCmd::SeekAbsolute(start));
+                                self.set_status(format!("→ {}", truncate(&title, 40)));
+                            }
+                        }
+                        self.modal = Modal::None;
+                    }
+                    _ => {}
+                }
+            }
+            Modal::Bookmarks => {
+                let n = self.store.bookmarks.len();
+                match key.code {
+                    KeyCode::Esc => self.modal = Modal::None,
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        self.modal_idx = (self.modal_idx + 1).min(n.saturating_sub(1));
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        self.modal_idx = self.modal_idx.saturating_sub(1);
+                    }
+                    KeyCode::Char('x') | KeyCode::Char('d') => {
+                        self.store.remove_bookmark(self.modal_idx);
+                        self.modal_idx = self
+                            .modal_idx
+                            .min(self.store.bookmarks.len().saturating_sub(1));
+                        if self.store.bookmarks.is_empty() {
+                            self.modal = Modal::None;
+                        }
+                    }
+                    KeyCode::Enter => {
+                        if let Some(bm) = self.store.bookmarks.get(self.modal_idx).cloned() {
+                            self.start_playback(bm.episode, PlayContext::None, Some(bm.position));
+                        }
+                        self.modal = Modal::None;
                     }
                     _ => {}
                 }
@@ -1280,8 +1444,65 @@ impl App {
         if let Some(np) = self.np.as_mut() {
             let new = (np.speed + delta).clamp(0.5, 3.0);
             np.speed = new;
+            let feed_id = np.episode.feed_id;
             let _ = self.player_tx.send(PlayerCmd::SetSpeed(new));
-            self.set_status(format!("Speed {new:.1}×"));
+            self.store.set_speed(feed_id, new); // remembered per show
+            self.set_status(format!("Speed {new:.1}× (saved for this show)"));
+        }
+    }
+
+    fn cycle_volume(&mut self) {
+        let cur = self.volume;
+        let idx = VOLUME_LEVELS
+            .iter()
+            .position(|v| (v - cur).abs() < 0.1)
+            .map(|i| (i + 1) % VOLUME_LEVELS.len())
+            .unwrap_or(0);
+        self.volume = VOLUME_LEVELS[idx];
+        let _ = self.player_tx.send(PlayerCmd::SetVolume(self.volume));
+        self.set_status(format!("Volume {}%", self.volume as i64));
+    }
+
+    fn toggle_skip_silence(&mut self) {
+        self.skip_silence = !self.skip_silence;
+        let _ = self.player_tx.send(PlayerCmd::SetAf(
+            if self.skip_silence { SKIP_SILENCE_AF.into() } else { String::new() },
+        ));
+        self.set_status(if self.skip_silence {
+            "Skip-silence on"
+        } else {
+            "Skip-silence off"
+        });
+    }
+
+    fn add_bookmark(&mut self) {
+        if let Some(np) = &self.np {
+            let ep = np.episode.clone();
+            let pos = np.position;
+            self.store.add_bookmark(&ep, pos);
+            self.set_status(format!("Bookmarked at {} 🔖", fmt_time(pos)));
+        } else {
+            self.set_status("Nothing playing to bookmark.");
+        }
+    }
+
+    fn apply_sleep_choice(&mut self, secs: i64) {
+        match secs {
+            0 => {
+                self.sleep_remaining = None;
+                self.sleep_eoe = false;
+                self.set_status("Sleep timer off");
+            }
+            -1 => {
+                self.sleep_remaining = None;
+                self.sleep_eoe = true;
+                self.set_status("Sleep timer: end of episode 💤");
+            }
+            n => {
+                self.sleep_remaining = Some(n as f64);
+                self.sleep_eoe = false;
+                self.set_status(format!("Sleep timer: {} min 💤", n / 60));
+            }
         }
     }
 

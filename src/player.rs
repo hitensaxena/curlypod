@@ -15,7 +15,11 @@ pub enum PlayerCmd {
     Load { url: String, start: f64, paused: bool },
     TogglePause,
     SeekRelative(f64),
+    SeekAbsolute(f64),
     SetSpeed(f64),
+    SetVolume(f64),
+    /// Set the mpv audio-filter chain (empty string clears it).
+    SetAf(String),
     ToggleMute,
     NextChapter,
     PrevChapter,
@@ -53,6 +57,7 @@ pub async fn spawn(evt_tx: UnboundedSender<PlayerEvent>) -> Result<UnboundedSend
         .arg("--no-terminal")
         .arg("--force-seekable=yes")
         .arg("--cache=yes")
+        .arg("--volume-max=200")
         .arg("--really-quiet")
         .arg(format!("--input-ipc-server={}", sock.display()))
         .stdin(Stdio::null())
@@ -127,8 +132,17 @@ async fn run(
                     PlayerCmd::SeekRelative(s) => {
                         write_line(&mut write_half, &json!({"command": ["seek", s, "relative"]})).await?;
                     }
+                    PlayerCmd::SeekAbsolute(s) => {
+                        write_line(&mut write_half, &json!({"command": ["seek", s, "absolute"]})).await?;
+                    }
                     PlayerCmd::SetSpeed(sp) => {
                         write_line(&mut write_half, &json!({"command": ["set_property", "speed", sp]})).await?;
+                    }
+                    PlayerCmd::SetVolume(v) => {
+                        write_line(&mut write_half, &json!({"command": ["set_property", "volume", v]})).await?;
+                    }
+                    PlayerCmd::SetAf(af) => {
+                        write_line(&mut write_half, &json!({"command": ["set_property", "af", af]})).await?;
                     }
                     PlayerCmd::ToggleMute => {
                         write_line(&mut write_half, &json!({"command": ["cycle", "mute"]})).await?;

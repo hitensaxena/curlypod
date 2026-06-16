@@ -25,6 +25,14 @@ chapter navigation are rock solid.
   them with auto-advance from one episode to the next.
 - **Player** — play / pause, seek ±15/30s, previous / next **chapter**, variable
   speed (0.5–3×), mute.
+- **Sleep timer** — 15/30/45/60 min or "end of episode" (`t`); remaining time
+  shows in the player bar and pauses you when it runs out.
+- **Chapter jump menu** — `g` opens a list of all chapters; Enter seeks there.
+- **Bookmarks** — mark the current moment (`b`) and jump back to any of them
+  later (`B`); persisted across sessions.
+- **Per-show speed memory** — your speed for each show is remembered and
+  re-applied automatically next time.
+- **Volume boost** (`v`, up to 200%) and **skip-silence** (`z`, mpv filter).
 - **Resume last playback** — every episode remembers its position; press `r` to
   jump back into the last thing you were listening to.
 - **Queue** — line up episodes; auto-advances to the next when one ends.
@@ -99,7 +107,11 @@ curlypod
 | `← →` / `h l` | seek −15s / +30s |
 | `[` `]` | previous / next chapter |
 | `n` `p` | next / previous in the current context (queue or playlist) |
-| `-` `=` | speed down / up |
+| `-` `=` | speed down / up (remembered per show) |
+| `t` | sleep timer |
+| `g` | jump to a chapter |
+| `b` `B` | bookmark here / browse bookmarks |
+| `v` `z` | volume boost / skip-silence |
 | `m` | mute |
 | `?` | help overlay |
 | `q` | quit |

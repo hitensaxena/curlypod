@@ -26,6 +26,13 @@ pub struct DownloadEntry {
     pub episode: Episode,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Bookmark {
+    pub episode: Episode,
+    pub position: f64,
+    pub created: i64,
+}
+
 /// All persisted state. Each field maps to one JSON file in the data dir.
 pub struct Store {
     pub subscriptions: Vec<Podcast>,
@@ -40,6 +47,9 @@ pub struct Store {
     pub feed_fetched: HashMap<i64, i64>,
     /// Unix time the inbox was last viewed; episodes newer than this are "new".
     pub inbox_seen: i64,
+    /// Remembered playback speed per show (feed_id -> speed).
+    pub speeds: HashMap<i64, f64>,
+    pub bookmarks: Vec<Bookmark>,
     data_dir: PathBuf,
 }
 
@@ -70,6 +80,8 @@ impl Store {
             inbox: parse(&data_dir, "inbox.json").unwrap_or_default(),
             feed_fetched: parse(&data_dir, "feed_fetched.json").unwrap_or_default(),
             inbox_seen: parse(&data_dir, "inbox_seen.json").unwrap_or(0),
+            speeds: parse(&data_dir, "speeds.json").unwrap_or_default(),
+            bookmarks: parse(&data_dir, "bookmarks.json").unwrap_or_default(),
             data_dir,
         }
     }
@@ -235,6 +247,38 @@ impl Store {
     pub fn mark_inbox_seen(&mut self) {
         self.inbox_seen = now();
         self.write("inbox_seen.json", &self.inbox_seen);
+    }
+
+    // ---- Per-show speed + bookmarks ------------------------------------
+
+    pub fn speed_for(&self, feed_id: i64) -> f64 {
+        self.speeds.get(&feed_id).copied().unwrap_or(1.0)
+    }
+
+    pub fn set_speed(&mut self, feed_id: i64, speed: f64) {
+        if (speed - 1.0).abs() < 0.01 {
+            self.speeds.remove(&feed_id);
+        } else {
+            self.speeds.insert(feed_id, speed);
+        }
+        self.write("speeds.json", &self.speeds);
+    }
+
+    pub fn add_bookmark(&mut self, ep: &Episode, position: f64) {
+        self.bookmarks.push(Bookmark {
+            episode: ep.clone(),
+            position,
+            created: now(),
+        });
+        self.bookmarks.sort_by(|a, b| b.created.cmp(&a.created));
+        self.write("bookmarks.json", &self.bookmarks);
+    }
+
+    pub fn remove_bookmark(&mut self, idx: usize) {
+        if idx < self.bookmarks.len() {
+            self.bookmarks.remove(idx);
+            self.write("bookmarks.json", &self.bookmarks);
+        }
     }
 
     // ---- OPML ----------------------------------------------------------
