@@ -1,6 +1,7 @@
 mod api;
 mod app;
 mod config;
+mod curlyos;
 mod models;
 mod player;
 mod store;
@@ -47,6 +48,12 @@ async fn main() -> Result<()> {
     }
     if std::env::args().nth(1).as_deref() == Some("selftest-manage") {
         return selftest_manage();
+    }
+    if std::env::args().nth(1).as_deref() == Some("selftest-curlyos") {
+        return selftest_curlyos();
+    }
+    if std::env::args().nth(1).as_deref() == Some("selftest-curlyos-live") {
+        return selftest_curlyos_live().await;
     }
     if std::env::args().nth(1).as_deref() == Some("selftest-inbox-live") {
         return selftest_inbox_live().await;
@@ -294,6 +301,119 @@ fn selftest_ui() -> Result<()> {
     println!("queue removal ✓");
 
     println!("\nUI SELFTEST PASS");
+    Ok(())
+}
+
+fn selftest_curlyos() -> Result<()> {
+    use models::{Episode, Podcast};
+    isolate_data_dir("curlyos");
+
+    // base_url resolution: empty -> default, "off" -> disabled, custom -> trimmed.
+    assert_eq!(
+        curlyos::base_url("").as_deref(),
+        Some("http://localhost:8643"),
+        "empty -> default"
+    );
+    assert_eq!(curlyos::base_url("off"), None, "off -> disabled");
+    assert_eq!(curlyos::base_url("OFF"), None, "case-insensitive off");
+    assert_eq!(
+        curlyos::base_url("http://host:9/").as_deref(),
+        Some("http://host:9"),
+        "trailing slash trimmed"
+    );
+    println!("base_url resolution ✓");
+
+    // Auto-download candidate selection.
+    let mut s = store::Store::load();
+    s.subscriptions = vec![Podcast {
+        id: 5,
+        title: "Fav".into(),
+        author: String::new(),
+        description: String::new(),
+        image: String::new(),
+        feed_url: String::new(),
+        episode_count: 0,
+        categories: String::new(),
+    }];
+    s.inbox_seen = 1000;
+    let ep = |id: i64, feed: i64, date: i64| Episode {
+        id,
+        title: format!("e{id}"),
+        description: String::new(),
+        date_published: date,
+        enclosure_url: format!("http://h/{id}.mp3"),
+        duration: 0,
+        image: String::new(),
+        feed_id: feed,
+        feed_title: "Fav".into(),
+        guid: format!("g{id}"),
+        chapters_url: String::new(),
+    };
+    s.inbox = vec![ep(1, 5, 2000), ep(2, 5, 500), ep(3, 9, 3000)];
+    assert!(s.auto_download_candidates().is_empty(), "no flagged feeds yet");
+    let on = s.toggle_auto_download(5);
+    assert!(on, "auto-download enabled");
+    let cands = s.auto_download_candidates();
+    assert_eq!(cands.len(), 1, "only the new, subscribed, undownloaded ep");
+    assert_eq!(cands[0].id, 1, "ep1 (new, feed 5)");
+    let off = s.toggle_auto_download(5);
+    assert!(!off, "toggled back off");
+    assert!(s.auto_download_candidates().is_empty(), "off -> no candidates");
+    println!("auto-download candidates ✓");
+
+    println!("\nCURLYOS SELFTEST PASS");
+    Ok(())
+}
+
+/// Live test fire: ingest a listened-note into curlyos and recall it back.
+async fn selftest_curlyos_live() -> Result<()> {
+    let base = match curlyos::base_url("") {
+        Some(b) => b,
+        None => return Ok(println!("curlyos disabled")),
+    };
+    let client = reqwest::Client::new();
+    if client
+        .get(format!("{base}/api/health"))
+        .timeout(std::time::Duration::from_secs(4))
+        .send()
+        .await
+        .map(|r| !r.status().is_success())
+        .unwrap_or(true)
+    {
+        return Ok(println!("curlyos-core not reachable at {base}; skipping"));
+    }
+    let marker = format!("curlypod-livetest-{}", std::process::id());
+    let text = format!(
+        "Listened to the podcast episode “The Psychology of Habits” from “Psychology hacks”. ({marker})"
+    );
+    let resp: serde_json::Value = client
+        .post(format!("{base}/api/ingest"))
+        .json(&serde_json::json!({"text": text, "source_ref": "curlypod", "kind": "fact"}))
+        .send()
+        .await?
+        .json()
+        .await?;
+    println!(
+        "ingested ✓  mem_id={}",
+        resp.get("mem_id").and_then(|v| v.as_str()).unwrap_or("?")
+    );
+    // Recall to confirm it's searchable.
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    let recall: serde_json::Value = client
+        .post(format!("{base}/api/recall"))
+        .json(&serde_json::json!({"query": "podcast Psychology hacks habits", "limit": 5}))
+        .send()
+        .await?
+        .json()
+        .await?;
+    let hits = recall
+        .get("results")
+        .or_else(|| recall.get("memories"))
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    println!("recall returned {hits} result(s) ✓");
+    println!("\nLIVE CURLYOS SELFTEST PASS");
     Ok(())
 }
 

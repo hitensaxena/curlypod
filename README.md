@@ -39,6 +39,11 @@ chapter navigation are rock solid.
 - **In-app setup** — `A` enters your Podcast Index key/secret (no file editing);
   search goes live immediately.
 - **Mouse** — scroll wheel moves the selection.
+- **Auto-download favorites** — mark a show with `D`; its new episodes download
+  automatically on inbox refresh (capped at 5/refresh).
+- **CurlyOS memory** — finishing an episode (or pressing `o`) pipes a listening
+  note into [curlyos-core](http://localhost:8643) via `POST /api/ingest`. Set
+  `curlyos_url` in config to point elsewhere, or `"off"` to disable.
 - **Resume last playback** — every episode remembers its position; press `r` to
   jump back into the last thing you were listening to.
 - **Queue** — line up episodes; auto-advances to the next when one ends.
@@ -67,9 +72,14 @@ Provide your Podcast Index credentials either way:
 ```json
 {
   "pi_key": "YOUR_KEY",
-  "pi_secret": "YOUR_SECRET"
+  "pi_secret": "YOUR_SECRET",
+  "curlyos_url": "http://localhost:8643"
 }
 ```
+
+(`curlyos_url` is optional — it enables piping listening history into
+curlyos-core memory; set it to `"off"` to disable. You can also set the keys
+in-app with `A`.)
 
 **Option B — environment variables:**
 
@@ -122,6 +132,8 @@ curlypod
 | `J` `K` | reorder selected item down / up (Queue or playlist) |
 | `H` | recently played (resume) |
 | `A` | enter Podcast Index key/secret in-app |
+| `D` | toggle auto-download for the selected show |
+| `o` | save current episode to CurlyOS memory |
 | `m` | mute |
 | `?` | help overlay |
 | `q` | quit |

@@ -358,9 +358,15 @@ fn podcast_item<'a>(app: &App, p: &'a crate::models::Podcast) -> ListItem<'a> {
     } else {
         Span::raw("  ")
     };
+    let auto = if app.store.is_auto_download(p.id) {
+        Span::styled("⤓ ", Style::default().fg(Color::Green))
+    } else {
+        Span::raw("")
+    };
     ListItem::new(Line::from(vec![
         star,
-        Span::styled(truncate(&p.title, 40), Style::default().fg(Color::White)),
+        auto,
+        Span::styled(truncate(&p.title, 38), Style::default().fg(Color::White)),
         Span::styled(
             format!("  · {}", truncate(&p.author, 22)),
             Style::default().fg(DIM),
@@ -859,6 +865,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
         kv("f", "filter list (all/unplayed/downloaded)"),
         kv("J K", "reorder item (Queue / playlist)"),
         kv("H", "recently played      A  set API key"),
+        kv("D o", "auto-download show / save to CurlyOS"),
         kv("scroll", "mouse wheel moves selection"),
         Line::raw(""),
         kv("q", "quit         ? close this"),

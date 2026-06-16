@@ -52,6 +52,8 @@ pub struct Store {
     pub bookmarks: Vec<Bookmark>,
     /// Recently played episodes, most-recent first.
     pub history: Vec<Episode>,
+    /// Feeds whose new episodes auto-download.
+    pub auto_download: std::collections::HashSet<i64>,
     data_dir: PathBuf,
 }
 
@@ -85,6 +87,7 @@ impl Store {
             speeds: parse(&data_dir, "speeds.json").unwrap_or_default(),
             bookmarks: parse(&data_dir, "bookmarks.json").unwrap_or_default(),
             history: parse(&data_dir, "history.json").unwrap_or_default(),
+            auto_download: parse(&data_dir, "auto_download.json").unwrap_or_default(),
             data_dir,
         }
     }
@@ -159,6 +162,38 @@ impl Store {
         } else {
             idx
         }
+    }
+
+    // ---- Auto-download favorites ---------------------------------------
+
+    pub fn is_auto_download(&self, feed_id: i64) -> bool {
+        self.auto_download.contains(&feed_id)
+    }
+
+    /// Inbox episodes from auto-download feeds that are new and not yet downloaded.
+    pub fn auto_download_candidates(&self) -> Vec<Episode> {
+        self.inbox
+            .iter()
+            .filter(|e| {
+                self.auto_download.contains(&e.feed_id)
+                    && self.is_new(e)
+                    && self.download_path(&e.key()).is_none()
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Toggle auto-download for a feed. Returns true if now enabled.
+    pub fn toggle_auto_download(&mut self, feed_id: i64) -> bool {
+        let now_on = if self.auto_download.contains(&feed_id) {
+            self.auto_download.remove(&feed_id);
+            false
+        } else {
+            self.auto_download.insert(feed_id);
+            true
+        };
+        self.write("auto_download.json", &self.auto_download);
+        now_on
     }
 
     // ---- History -------------------------------------------------------

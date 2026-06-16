@@ -750,11 +750,48 @@ impl App {
         self.play_episode(ep, ctx);
     }
 
+    fn ingest_listened(&self, ep: &Episode) {
+        if let Some(base) = crate::curlyos::base_url(&self.cfg.curlyos_url) {
+            let desc: String = ep.description.chars().take(280).collect();
+            let text = if desc.is_empty() {
+                format!(
+                    "Listened to the podcast episode “{}” from “{}”.",
+                    ep.title, ep.feed_title
+                )
+            } else {
+                format!(
+                    "Listened to the podcast episode “{}” from “{}”. Show notes: {}",
+                    ep.title, ep.feed_title, desc
+                )
+            };
+            crate::curlyos::ingest(base, text);
+        }
+    }
+
+    fn send_to_curlyos(&mut self) {
+        let ep = self
+            .np
+            .as_ref()
+            .map(|n| n.episode.clone())
+            .or_else(|| self.selected_episode());
+        match ep {
+            Some(ep) if crate::curlyos::base_url(&self.cfg.curlyos_url).is_some() => {
+                self.ingest_listened(&ep);
+                self.set_status("Saved to CurlyOS memory 📝");
+            }
+            Some(_) => self.set_status("CurlyOS integration is off (set curlyos_url)."),
+            None => self.set_status("No episode to save."),
+        }
+    }
+
     fn advance_after_end(&mut self) {
-        let Some(np) = &self.np else { return };
-        let ctx = np.context;
-        let key = np.episode.key();
+        let (ctx, ep) = match &self.np {
+            Some(n) => (n.context, n.episode.clone()),
+            None => return,
+        };
+        let key = ep.key();
         self.store.mark_finished(&key);
+        self.ingest_listened(&ep); // pipe completion into curlyos memory
 
         // "Sleep at end of episode" stops here instead of advancing.
         if self.sleep_eoe {
@@ -869,6 +906,7 @@ impl App {
                 } else {
                     "Inbox updated".into()
                 });
+                self.run_auto_downloads();
             }
             AppEvent::ImportProgress(done, total) => {
                 self.set_status(format!("Importing… {done}/{total}"));
@@ -966,7 +1004,7 @@ impl App {
         match self.view {
             View::New => "Enter play · a queue · f filter · H history · R refresh".into(),
             View::Discover => "/ search · Tab topics · Enter open · s save · A set key".into(),
-            View::Library => "Enter open · s unsubscribe · i import · e export".into(),
+            View::Library => "Enter open · s unsub · D auto-dl · i/e OPML".into(),
             View::Playlists => "Enter open · c new · x delete · J/K reorder inside".into(),
             View::Queue => "Enter play · x remove · J/K reorder · f filter".into(),
             View::Downloads => "Enter play offline · x delete · f filter".into(),
@@ -1123,6 +1161,10 @@ impl App {
                 self.modal = Modal::ApiKey { secret_step: false, key: String::new() };
                 self.text_input.clear();
             }
+
+            // CurlyOS integration.
+            KeyCode::Char('D') => self.toggle_auto_download(),
+            KeyCode::Char('o') => self.send_to_curlyos(),
             _ => {}
         }
         false
@@ -1532,6 +1574,37 @@ impl App {
         let len = self.visible_episodes().len();
         let idx = self.ep_idx().min(len.saturating_sub(1));
         self.set_ep_idx(idx);
+    }
+
+    fn toggle_auto_download(&mut self) {
+        if let Some(p) = self.selected_podcast() {
+            let on = self.store.toggle_auto_download(p.id);
+            if on && !self.store.is_subscribed(p.id) {
+                self.store.toggle_subscribe(&p); // auto-download implies subscribed
+            }
+            self.set_status(if on {
+                format!("Auto-download ON for “{}” ⤓", truncate(&p.title, 30))
+            } else {
+                format!("Auto-download off for “{}”", truncate(&p.title, 30))
+            });
+        } else {
+            self.set_status("Select a show to toggle auto-download.");
+        }
+    }
+
+    /// Download new, un-downloaded episodes of auto-download shows (capped).
+    fn run_auto_downloads(&mut self) {
+        if self.store.auto_download.is_empty() {
+            return;
+        }
+        let mut to_dl = self.store.auto_download_candidates();
+        to_dl.truncate(5);
+        if !to_dl.is_empty() {
+            self.set_status(format!("Auto-downloading {} new episode(s)…", to_dl.len()));
+            for e in to_dl {
+                self.download(&e);
+            }
+        }
     }
 
     fn cycle_filter(&mut self) {
