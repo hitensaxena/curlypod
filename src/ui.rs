@@ -941,61 +941,73 @@ fn draw_text_prompt(f: &mut Frame, app: &App, area: Rect, title: &str) {
 }
 
 fn draw_help(f: &mut Frame, area: Rect) {
-    let rect = centered(area, 60, 26);
-    f.render_widget(Clear, rect);
+    // Flat list of bindings, laid out in two columns so it always fits.
+    const PAIRS: &[(&str, &str)] = &[
+        ("1–6", "switch views"),
+        ("Tab", "cycle topics/views"),
+        ("/", "search"),
+        ("↑↓ jk", "move selection"),
+        ("Enter", "open / play"),
+        ("Esc", "back"),
+        ("Space", "play / pause"),
+        ("←→ hl", "seek ∓15/30s"),
+        ("[ ]", "prev/next chapter"),
+        ("g", "jump to chapter"),
+        ("n p", "next/prev in list"),
+        ("- =", "speed (per show)"),
+        ("t", "sleep timer"),
+        ("v z", "volume / skip-silence"),
+        ("m", "mute"),
+        ("b B", "bookmark / list"),
+        ("s", "save podcast"),
+        ("a", "queue episode"),
+        ("P", "add to playlist"),
+        ("c", "new playlist"),
+        ("d", "download"),
+        ("D", "auto-download show"),
+        ("x", "delete / mark played"),
+        ("f", "filter list"),
+        ("J K", "reorder item"),
+        ("r", "resume last"),
+        ("H", "history"),
+        ("R", "refresh inbox"),
+        ("i e", "import/export OPML"),
+        ("o", "save to CurlyOS"),
+        ("Y", "stats / year review"),
+        ("C", "settings"),
+        ("T", "cycle theme"),
+        ("A", "set API key"),
+        ("q", "quit"),
+    ];
 
-    let kv = |k: &str, v: &str| {
-        Line::from(vec![
+    let half = PAIRS.len().div_ceil(2);
+    let cell = |p: &(&str, &str)| {
+        vec![
             Span::styled(
-                format!("  {k:<10}"),
+                format!(" {:<6}", p.0),
                 Style::default().fg(accent()).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(v.to_string(), Style::default().fg(muted())),
-        ])
+            Span::styled(format!("{:<22}", p.1), Style::default().fg(muted())),
+        ]
     };
-    let lines = vec![
-        Line::raw(""),
-        kv("1–6", "New · Discover · Library · Playlists · Queue · Downloads"),
-        kv("Tab", "cycle Discover topics / views"),
-        kv("/", "search podcasts"),
-        kv("↑ ↓ j k", "move selection"),
-        kv("Enter", "open / play"),
-        kv("Esc", "back from a drill-down"),
-        kv("R", "refresh New episodes"),
-        kv("i e", "import / export OPML (Library)"),
-        kv("s", "save / unsubscribe podcast"),
-        kv("a", "add episode to queue"),
-        kv("P", "add episode to a playlist"),
-        kv("c", "create playlist (Playlists view)"),
-        kv("d", "download episode for offline"),
-        kv("x", "delete / remove / mark played"),
-        kv("r", "resume last played"),
-        Line::raw(""),
-        kv("Space", "play / pause"),
-        kv("← →", "seek −15s / +30s"),
-        kv("[ ]", "previous / next chapter"),
-        kv("n p", "next / previous in context"),
-        kv("- =", "speed down / up (saved per show)"),
-        kv("t", "sleep timer        m  mute"),
-        kv("g", "jump to chapter"),
-        kv("b B", "bookmark here / browse bookmarks"),
-        kv("v z", "volume boost / skip-silence"),
-        Line::raw(""),
-        kv("f", "filter list (all/unplayed/downloaded)"),
-        kv("J K", "reorder item (Queue / playlist)"),
-        kv("H", "recently played      A  set API key"),
-        kv("D o", "auto-download show / save to CurlyOS"),
-        kv("Y C T", "stats · settings · cycle theme"),
-        kv("scroll", "mouse wheel moves selection"),
-        Line::raw(""),
-        kv("q", "quit         ? close this"),
-    ];
+    let mut lines = vec![Line::raw("")];
+    for i in 0..half {
+        let mut spans = cell(&PAIRS[i]);
+        if let Some(p) = PAIRS.get(i + half) {
+            spans.push(Span::raw("  "));
+            spans.extend(cell(p));
+        }
+        lines.push(Line::from(spans));
+    }
+
+    let rect = centered(area, 66, (lines.len() as u16 + 2).min(area.height));
+    f.render_widget(Clear, rect);
     let p = Paragraph::new(lines).block(
         Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(accent()))
             .title(Span::styled(
-                " Keyboard ",
+                " Keyboard — Esc/any key to close ",
                 Style::default().fg(accent()).add_modifier(Modifier::BOLD),
             )),
     );
