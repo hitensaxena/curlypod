@@ -90,6 +90,16 @@ impl Client {
         let url = format!("{BASE}/episodes/byfeedid?id={feed_id}&max=300");
         Ok(parse_items(&self.get_json(&url).await?))
     }
+
+    /// Resolve a raw RSS feed URL to its Podcast Index entry (used by OPML import).
+    pub async fn by_feed_url(&self, feed_url: &str) -> Result<Option<Podcast>> {
+        let url = format!(
+            "{BASE}/podcasts/byfeedurl?url={}",
+            urlencoding::encode(feed_url)
+        );
+        let v = self.get_json(&url).await?;
+        Ok(v.get("feed").filter(|f| f.is_object()).map(parse_one))
+    }
 }
 
 fn s(v: &Value, key: &str) -> String {
@@ -100,38 +110,38 @@ fn i(v: &Value, key: &str) -> i64 {
     v.get(key).and_then(|x| x.as_i64()).unwrap_or(0)
 }
 
-fn parse_feeds(v: &Value) -> Vec<Podcast> {
-    let mut out = Vec::new();
-    let Some(feeds) = v.get("feeds").and_then(|f| f.as_array()) else {
-        return out;
+fn parse_one(f: &Value) -> Podcast {
+    let image = {
+        let a = s(f, "artwork");
+        if a.is_empty() { s(f, "image") } else { a }
     };
-    for f in feeds {
-        let image = {
-            let a = s(f, "artwork");
-            if a.is_empty() { s(f, "image") } else { a }
-        };
-        let categories = f
-            .get("categories")
-            .and_then(|c| c.as_object())
-            .map(|m| {
-                m.values()
-                    .filter_map(|x| x.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" · ")
-            })
-            .unwrap_or_default();
-        out.push(Podcast {
-            id: i(f, "id"),
-            title: s(f, "title"),
-            author: s(f, "author"),
-            description: s(f, "description"),
-            image,
-            feed_url: s(f, "url"),
-            episode_count: i(f, "episodeCount"),
-            categories,
-        });
+    let categories = f
+        .get("categories")
+        .and_then(|c| c.as_object())
+        .map(|m| {
+            m.values()
+                .filter_map(|x| x.as_str())
+                .collect::<Vec<_>>()
+                .join(" · ")
+        })
+        .unwrap_or_default();
+    Podcast {
+        id: i(f, "id"),
+        title: s(f, "title"),
+        author: s(f, "author"),
+        description: s(f, "description"),
+        image,
+        feed_url: s(f, "url"),
+        episode_count: i(f, "episodeCount"),
+        categories,
     }
-    out
+}
+
+fn parse_feeds(v: &Value) -> Vec<Podcast> {
+    v.get("feeds")
+        .and_then(|f| f.as_array())
+        .map(|arr| arr.iter().map(parse_one).collect())
+        .unwrap_or_default()
 }
 
 fn parse_items(v: &Value) -> Vec<Episode> {

@@ -11,6 +11,12 @@ chapter navigation are rock solid.
 
 ## Features
 
+- **New Episodes inbox** — the default landing view: the latest episodes across
+  every show you follow, merged newest-first. New-since-you-last-looked episodes
+  are marked `●` and the tab shows a count badge. Refreshes in the background on
+  launch (throttle-aware) and on demand with `R`.
+- **OPML import/export** — bring your subscriptions in from any other podcast app
+  (`i`) and back them up (`e`).
 - **Discover** — one-key topic browsing (Trending, AI, Design, Psychology,
   Philosophy, Spirituality, Technology, Science, Health, Business, History) plus
   free-text search across the whole Podcast Index.
@@ -74,8 +80,10 @@ curlypod
 
 | Key | Action |
 |-----|--------|
-| `1`–`5` | Discover · Library · Playlists · Queue · Downloads |
+| `1`–`6` | New · Discover · Library · Playlists · Queue · Downloads |
 | `Tab` | cycle Discover topics (or views elsewhere) |
+| `R` | refresh New episodes |
+| `i` / `e` | import / export OPML (Library view) |
 | `/` | search podcasts |
 | `↑ ↓` / `j k` | move selection |
 | `Enter` | open podcast/playlist · play episode |

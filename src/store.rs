@@ -34,12 +34,22 @@ pub struct Store {
     pub progress: HashMap<String, Progress>,
     pub downloads: HashMap<String, DownloadEntry>,
     pub last: Option<LastPlayed>,
+    /// Aggregated latest episodes across subscribed shows (cached for instant open).
+    pub inbox: Vec<Episode>,
+    /// feed_id -> last fetch unix time, so refresh can skip fresh feeds.
+    pub feed_fetched: HashMap<i64, i64>,
+    /// Unix time the inbox was last viewed; episodes newer than this are "new".
+    pub inbox_seen: i64,
     data_dir: PathBuf,
 }
 
 impl Store {
     pub fn load() -> Self {
-        let data_dir = config::dirs().data_dir().to_path_buf();
+        // CURLYPOD_DATA_DIR overrides the default location (used by self-tests so
+        // they never touch real user data).
+        let data_dir = std::env::var("CURLYPOD_DATA_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| config::dirs().data_dir().to_path_buf());
         let _ = std::fs::create_dir_all(&data_dir);
         let downloads_dir = data_dir.join("downloads");
         let _ = std::fs::create_dir_all(&downloads_dir);
@@ -57,6 +67,9 @@ impl Store {
             progress: parse(&data_dir, "progress.json").unwrap_or_default(),
             downloads: parse(&data_dir, "downloads.json").unwrap_or_default(),
             last: parse(&data_dir, "last.json"),
+            inbox: parse(&data_dir, "inbox.json").unwrap_or_default(),
+            feed_fetched: parse(&data_dir, "feed_fetched.json").unwrap_or_default(),
+            inbox_seen: parse(&data_dir, "inbox_seen.json").unwrap_or(0),
             data_dir,
         }
     }
@@ -158,6 +171,91 @@ impl Store {
         }
     }
 
+    // ---- Inbox (new episodes across subscriptions) ---------------------
+
+    pub fn save_inbox(&self) {
+        self.write("inbox.json", &self.inbox);
+    }
+    pub fn save_feed_fetched(&self) {
+        self.write("feed_fetched.json", &self.feed_fetched);
+    }
+
+    /// Merge freshly fetched episodes into the inbox: dedupe by key, keep only
+    /// episodes from still-subscribed feeds, sort newest-first, cap the size.
+    pub fn merge_inbox(&mut self, eps: Vec<Episode>) {
+        for mut e in eps {
+            // Backfill the show name from the subscription when the feed omits it.
+            if e.feed_title.trim().is_empty() {
+                if let Some(p) = self.subscriptions.iter().find(|p| p.id == e.feed_id) {
+                    e.feed_title = p.title.clone();
+                }
+            }
+            if !self.inbox.iter().any(|x| x.key() == e.key()) {
+                self.inbox.push(e);
+            }
+        }
+        let subscribed: std::collections::HashSet<i64> =
+            self.subscriptions.iter().map(|p| p.id).collect();
+        self.inbox.retain(|e| subscribed.contains(&e.feed_id));
+        // Backfill show names on any existing entries that lack one.
+        for e in &mut self.inbox {
+            if e.feed_title.trim().is_empty() {
+                if let Some(p) = self.subscriptions.iter().find(|p| p.id == e.feed_id) {
+                    e.feed_title = p.title.clone();
+                }
+            }
+        }
+        self.inbox
+            .sort_by(|a, b| b.date_published.cmp(&a.date_published));
+        self.inbox.truncate(200);
+        self.save_inbox();
+    }
+
+    pub fn record_fetched(&mut self, fetched: &[(i64, i64)]) {
+        for (id, ts) in fetched {
+            self.feed_fetched.insert(*id, *ts);
+        }
+        self.save_feed_fetched();
+    }
+
+    /// Count of inbox episodes published since last viewed and not finished.
+    pub fn inbox_new_count(&self) -> usize {
+        self.inbox
+            .iter()
+            .filter(|e| e.date_published > self.inbox_seen)
+            .filter(|e| !self.progress.get(&e.key()).map(|p| p.finished).unwrap_or(false))
+            .count()
+    }
+
+    pub fn is_new(&self, e: &Episode) -> bool {
+        e.date_published > self.inbox_seen
+            && !self.progress.get(&e.key()).map(|p| p.finished).unwrap_or(false)
+    }
+
+    pub fn mark_inbox_seen(&mut self) {
+        self.inbox_seen = now();
+        self.write("inbox_seen.json", &self.inbox_seen);
+    }
+
+    // ---- OPML ----------------------------------------------------------
+
+    /// Write subscriptions to an OPML file. Returns the count exported.
+    pub fn export_opml(&self, path: &std::path::Path) -> std::io::Result<usize> {
+        let mut s = String::from(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<opml version=\"2.0\">\n  <head><title>curlypod subscriptions</title></head>\n  <body>\n",
+        );
+        for p in &self.subscriptions {
+            s.push_str(&format!(
+                "    <outline type=\"rss\" text=\"{0}\" title=\"{0}\" xmlUrl=\"{1}\"/>\n",
+                xml_escape(&p.title),
+                xml_escape(&p.feed_url),
+            ));
+        }
+        s.push_str("  </body>\n</opml>\n");
+        std::fs::write(path, s)?;
+        Ok(self.subscriptions.len())
+    }
+
     // ---- Downloads -----------------------------------------------------
 
     pub fn add_download(&mut self, ep: &Episode, path: String) {
@@ -239,4 +337,36 @@ fn now() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// Extract feed URLs (xmlUrl attributes) from an OPML document.
+pub fn parse_opml_urls(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for (idx, _) in text.match_indices("xmlUrl=") {
+        let rest = &text[idx + "xmlUrl=".len()..];
+        let mut chars = rest.chars();
+        let quote = match chars.next() {
+            Some(q @ ('"' | '\'')) => q,
+            _ => continue,
+        };
+        if let Some(end) = rest[1..].find(quote) {
+            let url = &rest[1..1 + end];
+            let url = url
+                .replace("&amp;", "&")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"");
+            if !url.trim().is_empty() {
+                out.push(url);
+            }
+        }
+    }
+    out
 }

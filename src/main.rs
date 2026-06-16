@@ -35,6 +35,15 @@ async fn main() -> Result<()> {
     if std::env::args().nth(1).as_deref() == Some("selftest-ui") {
         return selftest_ui();
     }
+    if std::env::args().nth(1).as_deref() == Some("selftest-opml") {
+        return selftest_opml();
+    }
+    if std::env::args().nth(1).as_deref() == Some("selftest-inbox") {
+        return selftest_inbox();
+    }
+    if std::env::args().nth(1).as_deref() == Some("selftest-inbox-live") {
+        return selftest_inbox_live().await;
+    }
 
     let cfg = config::load();
 
@@ -189,11 +198,19 @@ async fn selftest_art() -> Result<()> {
     Ok(())
 }
 
+/// Point the store at a throwaway temp dir so self-tests never touch real data.
+fn isolate_data_dir(tag: &str) {
+    let dir = std::env::temp_dir().join(format!("curlypod-selftest-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::env::set_var("CURLYPOD_DATA_DIR", &dir);
+}
+
 fn selftest_ui() -> Result<()> {
     use app::{PlayContext, View};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use models::Episode;
 
+    isolate_data_dir("ui");
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<AppEvent>();
     let (ptx, _prx) = tokio::sync::mpsc::unbounded_channel();
     let cfg = config::Config::default(); // no keys -> no network
@@ -222,8 +239,8 @@ fn selftest_ui() -> Result<()> {
     app.store.queue.push(ep(1, "Episode One"));
     app.store.queue.push(ep(2, "Episode Two"));
 
-    // Create a playlist: go to Playlists view, press c, type "Faves", Enter.
-    press(&mut app, '3');
+    // Create a playlist: go to Playlists view (4), press c, type "Faves", Enter.
+    press(&mut app, '4');
     assert_eq!(app.view, View::Playlists, "view switch to Playlists");
     press(&mut app, 'c');
     for ch in "Faves".chars() {
@@ -235,7 +252,7 @@ fn selftest_ui() -> Result<()> {
     println!("playlist creation ✓");
 
     // Add a queued episode to the playlist via the picker.
-    press(&mut app, '4'); // Queue view
+    press(&mut app, '5'); // Queue view
     assert_eq!(app.view, View::Queue);
     press(&mut app, 'P'); // open playlist picker for queue[0]
     enter(&mut app); // choose playlist index 0
@@ -243,7 +260,7 @@ fn selftest_ui() -> Result<()> {
     println!("add-to-playlist ✓");
 
     // Open the playlist and confirm the drill shows that episode.
-    press(&mut app, '3');
+    press(&mut app, '4');
     enter(&mut app); // open playlist 0
     assert!(app.drilled(), "drilled into playlist");
     assert_eq!(app.shown_episodes().len(), 1, "playlist drill shows 1 episode");
@@ -260,15 +277,175 @@ fn selftest_ui() -> Result<()> {
     assert_eq!(app.store.playlists[0].episodes.len(), 0, "removed from playlist");
     println!("remove-from-playlist ✓");
 
-    // Queue removal: back out, Queue view, x removes one.
+    // Queue removal: back out, Queue view (5), x removes one.
     app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
-    press(&mut app, '4');
+    press(&mut app, '5');
     let before = app.store.queue.len();
     press(&mut app, 'x');
     assert_eq!(app.store.queue.len(), before - 1, "queue removal");
     println!("queue removal ✓");
 
     println!("\nUI SELFTEST PASS");
+    Ok(())
+}
+
+fn selftest_opml() -> Result<()> {
+    use models::Podcast;
+    isolate_data_dir("opml");
+
+    // Parse: extract xmlUrl values, decoding entities.
+    let sample = r#"<opml><body>
+      <outline type="rss" text="A" xmlUrl="https://a.com/feed.xml"/>
+      <outline type="rss" text="B" xmlUrl="https://b.com/rss?x=1&amp;y=2"/>
+      <outline text="folder"><outline xmlUrl='https://c.com/feed'/></outline>
+    </body></opml>"#;
+    let urls = store::parse_opml_urls(sample);
+    assert_eq!(urls.len(), 3, "parsed 3 feed urls");
+    assert_eq!(urls[1], "https://b.com/rss?x=1&y=2", "entity decoded");
+    assert_eq!(urls[2], "https://c.com/feed", "single-quoted url");
+    println!("OPML parse ✓");
+
+    // Export round-trip: subscriptions -> file -> parse back.
+    let mut s = store::Store::load();
+    let pod = |id: i64, title: &str, url: &str| Podcast {
+        id,
+        title: title.into(),
+        author: String::new(),
+        description: String::new(),
+        image: String::new(),
+        feed_url: url.into(),
+        episode_count: 0,
+        categories: String::new(),
+    };
+    s.subscriptions = vec![
+        pod(1, "Show & Tell", "https://x.com/a?b=1&c=2"),
+        pod(2, "Other", "https://y.com/feed"),
+    ];
+    let out = std::env::temp_dir().join(format!("curlypod-opml-{}.opml", std::process::id()));
+    let n = s.export_opml(&out)?;
+    assert_eq!(n, 2, "exported 2");
+    let text = std::fs::read_to_string(&out)?;
+    let back = store::parse_opml_urls(&text);
+    assert_eq!(back.len(), 2, "round-trip url count");
+    assert_eq!(back[0], "https://x.com/a?b=1&c=2", "ampersand round-trips");
+    let _ = std::fs::remove_file(&out);
+    println!("OPML export round-trip ✓");
+
+    println!("\nOPML SELFTEST PASS");
+    Ok(())
+}
+
+/// Live test fire: refresh the real inbox against real subscriptions + the API.
+/// Uses the real data dir, so it also pre-fills the inbox for the next launch.
+async fn selftest_inbox_live() -> Result<()> {
+    let cfg = config::load();
+    if !cfg.has_keys() {
+        return Ok(println!("no API key; skipping"));
+    }
+    let client = api::Client::new(cfg.pi_key, cfg.pi_secret);
+    let mut store = store::Store::load();
+    let feeds: Vec<(i64, String)> = store
+        .subscriptions
+        .iter()
+        .map(|p| (p.id, p.title.clone()))
+        .collect();
+    if feeds.is_empty() {
+        return Ok(println!("no subscriptions; save a show first"));
+    }
+    println!("refreshing {} subscribed show(s)…", feeds.len());
+    let now = chrono::Utc::now().timestamp();
+    let mut all = Vec::new();
+    let mut fetched = Vec::new();
+    for (id, title) in &feeds {
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        match client.episodes(*id).await {
+            Ok(eps) => {
+                println!("  {title}: {} episodes", eps.len());
+                all.extend(eps.into_iter().take(15));
+                fetched.push((*id, now));
+            }
+            Err(e) => println!("  {title}: error {e}"),
+        }
+    }
+    store.record_fetched(&fetched);
+    store.merge_inbox(all);
+    println!(
+        "\ninbox now has {} episodes, {} new ✓",
+        store.inbox.len(),
+        store.inbox_new_count()
+    );
+    println!("latest 5:");
+    for e in store.inbox.iter().take(5) {
+        println!("  • {}  ({})", e.title, e.feed_title);
+    }
+    println!("\nLIVE INBOX SELFTEST PASS");
+    Ok(())
+}
+
+fn selftest_inbox() -> Result<()> {
+    use models::{Episode, Podcast};
+    isolate_data_dir("inbox");
+
+    let mut s = store::Store::load();
+    s.subscriptions = vec![
+        Podcast {
+            id: 10,
+            title: "Feed Ten".into(),
+            author: String::new(),
+            description: String::new(),
+            image: String::new(),
+            feed_url: String::new(),
+            episode_count: 0,
+            categories: String::new(),
+        },
+        Podcast {
+            id: 20,
+            title: "Feed Twenty".into(),
+            author: String::new(),
+            description: String::new(),
+            image: String::new(),
+            feed_url: String::new(),
+            episode_count: 0,
+            categories: String::new(),
+        },
+    ];
+    s.inbox_seen = 1000;
+
+    let ep = |id: i64, feed: i64, date: i64| Episode {
+        id,
+        title: format!("ep{id}"),
+        description: String::new(),
+        date_published: date,
+        enclosure_url: format!("http://h/{id}.mp3"),
+        duration: 0,
+        image: String::new(),
+        feed_id: feed,
+        feed_title: format!("Feed {feed}"),
+        guid: format!("g{id}"),
+        chapters_url: String::new(),
+    };
+
+    s.merge_inbox(vec![
+        ep(1, 10, 2000), // subscribed, new (>1000)
+        ep(2, 20, 1500), // subscribed, new
+        ep(3, 99, 3000), // NOT subscribed -> dropped
+        ep(4, 10, 500),  // subscribed, old (<1000) -> not new
+        ep(1, 10, 2000), // duplicate -> deduped
+    ]);
+
+    assert_eq!(s.inbox.len(), 3, "kept 3 (dropped unsubscribed + dedup)");
+    assert_eq!(s.inbox[0].id, 1, "sorted newest-first (date 2000 first)");
+    assert_eq!(s.inbox[2].id, 4, "oldest last");
+    assert_eq!(s.inbox_new_count(), 2, "two episodes newer than seen");
+    println!("inbox merge/sort/dedupe ✓");
+    println!("inbox new-count ✓");
+
+    // Marking finished removes it from the new count.
+    s.mark_finished(&ep(1, 10, 2000).key());
+    assert_eq!(s.inbox_new_count(), 1, "finished episode no longer 'new'");
+    println!("finished excluded from new ✓");
+
+    println!("\nINBOX SELFTEST PASS");
     Ok(())
 }
 

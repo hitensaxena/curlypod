@@ -28,6 +28,7 @@ pub const TOPICS: &[(&str, &str, bool)] = &[
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
+    New,
     Discover,
     Library,
     Playlists,
@@ -35,7 +36,8 @@ pub enum View {
     Downloads,
 }
 
-pub const VIEW_ORDER: [View; 5] = [
+pub const VIEW_ORDER: [View; 6] = [
+    View::New,
     View::Discover,
     View::Library,
     View::Playlists,
@@ -67,6 +69,10 @@ pub enum Modal {
     PlaylistPicker(Episode),
     /// Text-entry for a new playlist name; the optional episode is added on create.
     NewPlaylist(Option<Episode>),
+    /// Path entry to import subscriptions from an OPML file.
+    OpmlImport,
+    /// Path entry to export subscriptions to an OPML file.
+    OpmlExport,
 }
 
 /// Messages from background tasks (network, player) into the main loop.
@@ -76,6 +82,10 @@ pub enum AppEvent {
     Episodes(i64, Result<Vec<Episode>, String>),
     Downloaded(Episode, Result<String, String>),
     Artwork(String, image::DynamicImage),
+    InboxProgress(usize, usize),
+    InboxRefreshed(Vec<Episode>, Vec<(i64, i64)>),
+    ImportProgress(usize, usize),
+    Imported(Vec<Podcast>),
 }
 
 pub struct NowPlaying {
@@ -127,6 +137,7 @@ pub struct App {
     pub episodes: Vec<Episode>, // populated for Drill::Podcast
     pub episode_idx: usize,
 
+    pub new_idx: usize,
     pub library_idx: usize,
     pub queue_idx: usize,
     pub playlists_idx: usize,
@@ -191,6 +202,7 @@ impl App {
             drill: Drill::None,
             episodes: Vec::new(),
             episode_idx: 0,
+            new_idx: 0,
             library_idx: 0,
             queue_idx: 0,
             playlists_idx: 0,
@@ -207,8 +219,13 @@ impl App {
             last_art_url: String::new(),
             art_settle: 0,
         };
+        let has_subs = !app.store.subscriptions.is_empty();
         if has_keys {
             app.load_topic(0);
+            if has_subs {
+                app.view = View::New;
+                app.refresh_inbox(false);
+            }
         } else {
             app.view = View::Library;
         }
@@ -300,6 +317,92 @@ impl App {
         }
     }
 
+    /// Refresh the New-episodes inbox by fetching subscribed feeds. Throttle-aware:
+    /// one feed at a time with a small delay, and (unless forced) only feeds that
+    /// haven't been fetched in the last ~30 minutes.
+    fn refresh_inbox(&mut self, force: bool) {
+        let Some(api) = self.api.clone() else { return };
+        let now = unix_now();
+        let feeds: Vec<i64> = self
+            .store
+            .subscriptions
+            .iter()
+            .filter(|p| {
+                force
+                    || self
+                        .store
+                        .feed_fetched
+                        .get(&p.id)
+                        .map_or(true, |t| now - t > 1800)
+            })
+            .map(|p| p.id)
+            .collect();
+        if feeds.is_empty() {
+            self.set_status("Inbox is up to date.");
+            return;
+        }
+        self.loading = true;
+        let total = feeds.len();
+        self.set_status(format!("Refreshing {total} shows…"));
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let mut all = Vec::new();
+            let mut fetched = Vec::new();
+            for (i, fid) in feeds.iter().enumerate() {
+                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                if let Ok(eps) = api.episodes(*fid).await {
+                    all.extend(eps.into_iter().take(15));
+                    fetched.push((*fid, now));
+                }
+                let _ = tx.send(AppEvent::InboxProgress(i + 1, total));
+            }
+            let _ = tx.send(AppEvent::InboxRefreshed(all, fetched));
+        });
+    }
+
+    fn export_opml(&mut self, path: String) {
+        let path = expand_tilde(&path);
+        match self.store.export_opml(std::path::Path::new(&path)) {
+            Ok(n) => self.set_status(format!("Exported {n} subscriptions → {path}")),
+            Err(e) => self.set_status(format!("Export failed: {e}")),
+        }
+    }
+
+    fn import_opml(&mut self, path: String) {
+        let Some(api) = self.api.clone() else {
+            self.set_status("Importing needs a Podcast Index API key.");
+            return;
+        };
+        let path = expand_tilde(&path);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                self.set_status(format!("Can't read {path}: {e}"));
+                return;
+            }
+        };
+        let urls = crate::store::parse_opml_urls(&text);
+        if urls.is_empty() {
+            self.set_status("No feeds found in that OPML file.");
+            return;
+        }
+        self.loading = true;
+        self.set_status(format!("Importing {} feeds…", urls.len()));
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let total = urls.len();
+            let mut found = Vec::new();
+            for (i, u) in urls.iter().enumerate() {
+                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                if let Ok(Some(p)) = api.by_feed_url(u).await {
+                    found.push(p);
+                }
+                let _ = tx.send(AppEvent::ImportProgress(i + 1, total));
+            }
+            let _ = tx.send(AppEvent::Imported(found));
+        });
+    }
+
     fn download(&mut self, ep: &Episode) {
         let key = ep.key();
         if self.store.download_path(&key).is_some() {
@@ -367,6 +470,12 @@ impl App {
             return String::new();
         }
         match self.view {
+            View::New => self
+                .store
+                .inbox
+                .get(self.new_idx)
+                .map(|e| e.image.clone())
+                .unwrap_or_default(),
             View::Discover => self
                 .results
                 .get(self.results_idx)
@@ -601,6 +710,39 @@ impl App {
                     self.art = Some(Art { url, proto });
                 }
             }
+            AppEvent::InboxProgress(done, total) => {
+                self.set_status(format!("Refreshing shows… {done}/{total}"));
+            }
+            AppEvent::InboxRefreshed(eps, fetched) => {
+                self.loading = false;
+                self.store.record_fetched(&fetched);
+                self.store.merge_inbox(eps);
+                let n = self.store.inbox_new_count();
+                self.new_idx = 0;
+                self.set_status(if n > 0 {
+                    format!("Inbox updated · {n} new")
+                } else {
+                    "Inbox updated".into()
+                });
+            }
+            AppEvent::ImportProgress(done, total) => {
+                self.set_status(format!("Importing… {done}/{total}"));
+            }
+            AppEvent::Imported(found) => {
+                self.loading = false;
+                let mut added = 0;
+                for p in found {
+                    if !self.store.is_subscribed(p.id) {
+                        self.store.subscriptions.push(p);
+                        added += 1;
+                    }
+                }
+                self.store.save_subscriptions();
+                self.set_status(format!("Imported {added} new shows"));
+                if added > 0 {
+                    self.refresh_inbox(false);
+                }
+            }
         }
     }
 
@@ -658,8 +800,9 @@ impl App {
             return "Enter play · a queue · P playlist · d download · Esc back".into();
         }
         match self.view {
+            View::New => "Enter play · a queue · R refresh · ● = new".into(),
             View::Discover => "/ search · Tab topics · Enter open · s save".into(),
-            View::Library => "Enter open · s unsubscribe".into(),
+            View::Library => "Enter open · s unsubscribe · i import · e export".into(),
             View::Playlists => "Enter open · c new · x delete".into(),
             View::Queue => "Enter play · x remove · n/p next/prev".into(),
             View::Downloads => "Enter play offline · x delete · P playlist".into(),
@@ -690,11 +833,12 @@ impl App {
             }
             KeyCode::Char('?') => self.modal = Modal::Help,
 
-            KeyCode::Char('1') => self.switch_view(View::Discover),
-            KeyCode::Char('2') => self.switch_view(View::Library),
-            KeyCode::Char('3') => self.switch_view(View::Playlists),
-            KeyCode::Char('4') => self.switch_view(View::Queue),
-            KeyCode::Char('5') => self.switch_view(View::Downloads),
+            KeyCode::Char('1') => self.switch_view(View::New),
+            KeyCode::Char('2') => self.switch_view(View::Discover),
+            KeyCode::Char('3') => self.switch_view(View::Library),
+            KeyCode::Char('4') => self.switch_view(View::Playlists),
+            KeyCode::Char('5') => self.switch_view(View::Queue),
+            KeyCode::Char('6') => self.switch_view(View::Downloads),
 
             KeyCode::Tab => {
                 if self.view == View::Discover && !self.drilled() && self.api.is_some() {
@@ -742,6 +886,19 @@ impl App {
             }
             KeyCode::Char('x') => self.delete_or_toggle_selected(),
             KeyCode::Char('r') => self.resume_last(),
+            KeyCode::Char('R') => self.refresh_inbox(true),
+            KeyCode::Char('i') => {
+                if self.view == View::Library && !self.drilled() {
+                    self.modal = Modal::OpmlImport;
+                    self.text_input = default_opml_path(false);
+                }
+            }
+            KeyCode::Char('e') => {
+                if self.view == View::Library && !self.drilled() {
+                    self.modal = Modal::OpmlExport;
+                    self.text_input = default_opml_path(true);
+                }
+            }
 
             KeyCode::Char(' ') => {
                 if self.np.is_some() {
@@ -844,11 +1001,37 @@ impl App {
                     _ => {}
                 }
             }
+            Modal::OpmlImport | Modal::OpmlExport => {
+                let is_import = matches!(self.modal, Modal::OpmlImport);
+                match key.code {
+                    KeyCode::Esc => self.modal = Modal::None,
+                    KeyCode::Backspace => {
+                        self.text_input.pop();
+                    }
+                    KeyCode::Char(c) => self.text_input.push(c),
+                    KeyCode::Enter => {
+                        let path = self.text_input.trim().to_string();
+                        self.modal = Modal::None;
+                        if !path.is_empty() {
+                            if is_import {
+                                self.import_opml(path);
+                            } else {
+                                self.export_opml(path);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
             Modal::None => {}
         }
     }
 
     fn switch_view(&mut self, v: View) {
+        // Leaving the inbox marks everything currently there as seen.
+        if self.view == View::New && v != View::New {
+            self.store.mark_inbox_seen();
+        }
         self.view = v;
         self.drill = Drill::None;
     }
@@ -873,6 +1056,7 @@ impl App {
             return (self.episode_idx, self.shown_episodes().len());
         }
         match self.view {
+            View::New => (self.new_idx, self.store.inbox.len()),
             View::Discover => (self.results_idx, self.results.len()),
             View::Library => (self.library_idx, self.store.subscriptions.len()),
             View::Playlists => (self.playlists_idx, self.store.playlists.len()),
@@ -887,6 +1071,7 @@ impl App {
             return;
         }
         match self.view {
+            View::New => self.new_idx = v,
             View::Discover => self.results_idx = v,
             View::Library => self.library_idx = v,
             View::Playlists => self.playlists_idx = v,
@@ -907,6 +1092,11 @@ impl App {
             return;
         }
         match self.view {
+            View::New => {
+                if let Some(ep) = self.store.inbox.get(self.new_idx).cloned() {
+                    self.play_episode(ep, PlayContext::None);
+                }
+            }
             View::Discover => {
                 if let Some(p) = self.results.get(self.results_idx).cloned() {
                     self.open_detail(p);
@@ -951,6 +1141,7 @@ impl App {
             return self.shown_episodes().get(self.episode_idx).cloned();
         }
         match self.view {
+            View::New => self.store.inbox.get(self.new_idx).cloned(),
             View::Queue => self.store.queue.get(self.queue_idx).cloned(),
             View::Downloads => self
                 .store
@@ -1165,4 +1356,29 @@ fn sanitize(s: &str) -> String {
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
     cleaned.chars().take(80).collect()
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn expand_tilde(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return format!("{home}/{rest}");
+        }
+    }
+    path.to_string()
+}
+
+fn default_opml_path(export: bool) -> String {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    if export {
+        format!("{home}/curlypod-subscriptions.opml")
+    } else {
+        format!("{home}/Downloads/subscriptions.opml")
+    }
 }

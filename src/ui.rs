@@ -83,17 +83,24 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         }
     };
 
+    let new_count = app.store.inbox_new_count();
+    let new_label = if new_count > 0 {
+        format!("1·New ({new_count})")
+    } else {
+        "1·New".to_string()
+    };
     let tabs = Line::from(vec![
         Span::styled(
             "  curlypod ",
             Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
         ),
         Span::raw(" "),
-        tab("1·Discover", View::Discover),
-        tab("2·Library", View::Library),
-        tab("3·Playlists", View::Playlists),
-        tab("4·Queue", View::Queue),
-        tab("5·Downloads", View::Downloads),
+        tab(&new_label, View::New),
+        tab("2·Discover", View::Discover),
+        tab("3·Library", View::Library),
+        tab("4·Playlists", View::Playlists),
+        tab("5·Queue", View::Queue),
+        tab("6·Downloads", View::Downloads),
     ]);
 
     let second = if app.searching {
@@ -165,6 +172,15 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect) {
         (format!("Episodes ({})", eps.len()), items, app.episode_idx)
     } else {
         match app.view {
+            View::New => {
+                let items: Vec<ListItem> =
+                    app.store.inbox.iter().map(|e| inbox_item(app, e)).collect();
+                (
+                    format!("New Episodes ({})", app.store.inbox.len()),
+                    items,
+                    app.new_idx,
+                )
+            }
             View::Discover => {
                 let items = app.results.iter().map(|p| podcast_item(app, p)).collect();
                 (
@@ -316,6 +332,32 @@ fn episode_item<'a>(app: &App, e: &'a crate::models::Episode) -> ListItem<'a> {
     ]))
 }
 
+fn inbox_item<'a>(app: &App, e: &'a crate::models::Episode) -> ListItem<'a> {
+    let key = e.key();
+    let dot = if app.store.is_new(e) {
+        Span::styled("● ", Style::default().fg(ACCENT))
+    } else if app.store.progress_for(&key).map(|p| p.finished).unwrap_or(false) {
+        Span::styled("✓ ", Style::default().fg(Color::Green))
+    } else {
+        Span::raw("  ")
+    };
+    let dl = if app.store.download_path(&key).is_some() {
+        Span::styled("⬇", Style::default().fg(Color::Green))
+    } else {
+        Span::raw(" ")
+    };
+    ListItem::new(Line::from(vec![
+        dot,
+        dl,
+        Span::raw(" "),
+        Span::styled(truncate(&e.title, 40), Style::default().fg(Color::White)),
+        Span::styled(
+            format!("  · {}  {}", truncate(&e.feed_title, 18), fmt_date(e.date_published)),
+            Style::default().fg(DIM),
+        ),
+    ]))
+}
+
 fn podcast_item<'a>(app: &App, p: &'a crate::models::Podcast) -> ListItem<'a> {
     let star = if app.store.is_subscribed(p.id) {
         Span::styled("★ ", Style::default().fg(Color::Yellow))
@@ -335,32 +377,39 @@ fn podcast_item<'a>(app: &App, p: &'a crate::models::Podcast) -> ListItem<'a> {
 fn draw_info_text(f: &mut Frame, app: &App, area: Rect) {
     let mut lines: Vec<Line> = Vec::new();
 
-    if app.drilled() {
-        if let Some(e) = app.shown_episodes().get(app.episode_idx) {
-            lines.push(Line::styled(
-                e.title.clone(),
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            ));
-            lines.push(Line::raw(""));
-            let mut meta = Vec::new();
-            if e.duration > 0 {
-                meta.push(format!("⏱ {}", fmt_time(e.duration as f64)));
+    let ep = if app.drilled() {
+        app.shown_episodes().get(app.episode_idx).cloned()
+    } else {
+        info_episode(app)
+    };
+
+    if let Some(e) = ep {
+        lines.push(Line::styled(
+            e.title.clone(),
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ));
+        if !e.feed_title.is_empty() && !app.drilled() {
+            lines.push(Line::styled(e.feed_title.clone(), Style::default().fg(ACCENT)));
+        }
+        lines.push(Line::raw(""));
+        let mut meta = Vec::new();
+        if e.duration > 0 {
+            meta.push(format!("⏱ {}", fmt_time(e.duration as f64)));
+        }
+        meta.push(format!("📅 {}", fmt_date(e.date_published)));
+        if let Some(pr) = app.store.progress_for(&e.key()) {
+            if pr.finished {
+                meta.push("✓ played".into());
+            } else if pr.position > 30.0 {
+                meta.push(format!("◔ {} in", fmt_time(pr.position)));
             }
-            meta.push(format!("📅 {}", fmt_date(e.date_published)));
-            if let Some(pr) = app.store.progress_for(&e.key()) {
-                if pr.finished {
-                    meta.push("✓ played".into());
-                } else if pr.position > 30.0 {
-                    meta.push(format!("◔ {} in", fmt_time(pr.position)));
-                }
-            }
-            lines.push(Line::styled(meta.join("   "), Style::default().fg(ACCENT)));
-            lines.push(Line::raw(""));
-            for l in wrap_text(&e.description, 320) {
-                lines.push(Line::styled(l, Style::default().fg(MUTED)));
-            }
+        }
+        lines.push(Line::styled(meta.join("   "), Style::default().fg(ACCENT)));
+        lines.push(Line::raw(""));
+        for l in wrap_text(&e.description, 320) {
+            lines.push(Line::styled(l, Style::default().fg(MUTED)));
         }
     } else if let Some(p) = info_podcast(app) {
         lines.push(Line::styled(
@@ -501,7 +550,13 @@ fn draw_modal(f: &mut Frame, app: &App, area: Rect) {
         Modal::None => {}
         Modal::Help => draw_help(f, area),
         Modal::PlaylistPicker(_) => draw_playlist_picker(f, app, area),
-        Modal::NewPlaylist(_) => draw_new_playlist(f, app, area),
+        Modal::NewPlaylist(_) => draw_text_prompt(f, app, area, " New playlist name (Enter to create) "),
+        Modal::OpmlImport => {
+            draw_text_prompt(f, app, area, " Import OPML — path (Enter to import) ")
+        }
+        Modal::OpmlExport => {
+            draw_text_prompt(f, app, area, " Export OPML — path (Enter to export) ")
+        }
     }
 }
 
@@ -558,8 +613,8 @@ fn draw_playlist_picker(f: &mut Frame, app: &App, area: Rect) {
     f.render_stateful_widget(list, rect, &mut state);
 }
 
-fn draw_new_playlist(f: &mut Frame, app: &App, area: Rect) {
-    let rect = centered(area, 50, 3);
+fn draw_text_prompt(f: &mut Frame, app: &App, area: Rect, title: &str) {
+    let rect = centered(area, 64, 3);
     f.render_widget(Clear, rect);
     let p = Paragraph::new(Line::from(vec![
         Span::raw(" "),
@@ -575,7 +630,7 @@ fn draw_new_playlist(f: &mut Frame, app: &App, area: Rect) {
             .borders(Borders::ALL)
             .border_style(Style::default().fg(ACCENT))
             .title(Span::styled(
-                " New playlist name (Enter to create) ",
+                title.to_string(),
                 Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
             )),
     );
@@ -597,12 +652,14 @@ fn draw_help(f: &mut Frame, area: Rect) {
     };
     let lines = vec![
         Line::raw(""),
-        kv("1–5", "Discover · Library · Playlists · Queue · Downloads"),
+        kv("1–6", "New · Discover · Library · Playlists · Queue · Downloads"),
         kv("Tab", "cycle Discover topics / views"),
         kv("/", "search podcasts"),
         kv("↑ ↓ j k", "move selection"),
         kv("Enter", "open / play"),
         kv("Esc", "back from a drill-down"),
+        kv("R", "refresh New episodes"),
+        kv("i e", "import / export OPML (Library)"),
         kv("s", "save / unsubscribe podcast"),
         kv("a", "add episode to queue"),
         kv("P", "add episode to a playlist"),
@@ -633,6 +690,19 @@ fn draw_help(f: &mut Frame, area: Rect) {
 
 // ---- helpers -----------------------------------------------------------
 
+fn info_episode(app: &App) -> Option<crate::models::Episode> {
+    match app.view {
+        View::New => app.store.inbox.get(app.new_idx).cloned(),
+        View::Queue => app.store.queue.get(app.queue_idx).cloned(),
+        View::Downloads => app
+            .store
+            .downloaded_episodes()
+            .get(app.downloads_idx)
+            .map(|(e, _)| e.clone()),
+        _ => None,
+    }
+}
+
 fn info_podcast(app: &App) -> Option<crate::models::Podcast> {
     if let Drill::Podcast(p) = &app.drill {
         return Some(p.clone());
@@ -649,6 +719,13 @@ fn empty_hint(app: &App) -> String {
         return "No episodes here.".into();
     }
     match app.view {
+        View::New => {
+            if app.store.subscriptions.is_empty() {
+                "Save shows in Library, then new episodes land here. (R to refresh)".into()
+            } else {
+                "No episodes yet — press R to refresh your subscriptions.".into()
+            }
+        }
         View::Discover => {
             if app.api.is_none() {
                 "Set a Podcast Index API key (see README) and restart to search.".into()
