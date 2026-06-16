@@ -29,6 +29,12 @@ async fn main() -> Result<()> {
     if std::env::args().nth(1).as_deref() == Some("selftest-api") {
         return selftest_api().await;
     }
+    if std::env::args().nth(1).as_deref() == Some("selftest-art") {
+        return selftest_art().await;
+    }
+    if std::env::args().nth(1).as_deref() == Some("selftest-ui") {
+        return selftest_ui();
+    }
 
     let cfg = config::load();
 
@@ -56,10 +62,17 @@ async fn main() -> Result<()> {
         });
     }
 
-    let mut app = App::new(&cfg, tx, player_tx);
-
     // Terminal setup.
     enable_raw_mode()?;
+
+    // Detect the terminal's image protocol (Kitty/iTerm2/Sixel, else halfblocks).
+    // Must query stdout while in raw mode, before the alternate screen.
+    let picker = ratatui_image::picker::Picker::from_query_stdio()
+        .ok()
+        .or_else(|| Some(ratatui_image::picker::Picker::from_fontsize((8, 16))));
+
+    let mut app = App::new(&cfg, tx, player_tx, picker);
+
     let mut out = stdout();
     execute!(out, EnterAlternateScreen)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(out))?;
@@ -144,6 +157,118 @@ async fn selftest_api() -> Result<()> {
         }
         Err(e) => println!("search error: {e}"),
     }
+    Ok(())
+}
+
+async fn selftest_art() -> Result<()> {
+    // Fetch a real podcast artwork URL and run it through the decode + protocol path.
+    let cfg = config::load();
+    let url = if let Some(u) = std::env::args().nth(2) {
+        u
+    } else if cfg.has_keys() {
+        let client = api::Client::new(cfg.pi_key, cfg.pi_secret);
+        let feeds = client.search("philosophy").await?;
+        feeds
+            .iter()
+            .find(|f| !f.image.is_empty())
+            .map(|f| f.image.clone())
+            .ok_or_else(|| anyhow::anyhow!("no artwork in results"))?
+    } else {
+        return Ok(println!("no key/url; skipping art test"));
+    };
+    println!("fetching artwork: {url}");
+    let bytes = reqwest::get(&url).await?.error_for_status()?.bytes().await?;
+    println!("downloaded {} bytes ✓", bytes.len());
+    let img = image::load_from_memory(&bytes)?;
+    use image::GenericImageView;
+    let (w, h) = img.dimensions();
+    println!("decoded image {w}×{h} ✓");
+    let picker = ratatui_image::picker::Picker::from_fontsize((8, 16));
+    let _proto = picker.new_resize_protocol(img);
+    println!("built resize protocol ✓\n\nART SELFTEST PASS");
+    Ok(())
+}
+
+fn selftest_ui() -> Result<()> {
+    use app::{PlayContext, View};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use models::Episode;
+
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<AppEvent>();
+    let (ptx, _prx) = tokio::sync::mpsc::unbounded_channel();
+    let cfg = config::Config::default(); // no keys -> no network
+    let mut app = App::new(&cfg, tx, ptx, None);
+
+    let key = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty());
+    let press = |app: &mut App, c: char| {
+        app.on_key(key(c));
+    };
+    let enter = |app: &mut App| app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+
+    // Seed a couple of episodes into the queue (stands in for real data).
+    let ep = |id: i64, t: &str| Episode {
+        id,
+        title: t.into(),
+        description: String::new(),
+        date_published: 0,
+        enclosure_url: format!("http://example.com/{id}.mp3"),
+        duration: 1800,
+        image: String::new(),
+        feed_id: 1,
+        feed_title: "Test Feed".into(),
+        guid: format!("guid-{id}"),
+        chapters_url: String::new(),
+    };
+    app.store.queue.push(ep(1, "Episode One"));
+    app.store.queue.push(ep(2, "Episode Two"));
+
+    // Create a playlist: go to Playlists view, press c, type "Faves", Enter.
+    press(&mut app, '3');
+    assert_eq!(app.view, View::Playlists, "view switch to Playlists");
+    press(&mut app, 'c');
+    for ch in "Faves".chars() {
+        press(&mut app, ch);
+    }
+    enter(&mut app);
+    assert_eq!(app.store.playlists.len(), 1, "playlist created");
+    assert_eq!(app.store.playlists[0].name, "Faves");
+    println!("playlist creation ✓");
+
+    // Add a queued episode to the playlist via the picker.
+    press(&mut app, '4'); // Queue view
+    assert_eq!(app.view, View::Queue);
+    press(&mut app, 'P'); // open playlist picker for queue[0]
+    enter(&mut app); // choose playlist index 0
+    assert_eq!(app.store.playlists[0].episodes.len(), 1, "episode added to playlist");
+    println!("add-to-playlist ✓");
+
+    // Open the playlist and confirm the drill shows that episode.
+    press(&mut app, '3');
+    enter(&mut app); // open playlist 0
+    assert!(app.drilled(), "drilled into playlist");
+    assert_eq!(app.shown_episodes().len(), 1, "playlist drill shows 1 episode");
+    println!("playlist drill ✓");
+
+    // Play it from the playlist; context must be Playlist.
+    enter(&mut app);
+    let ctx = app.np.as_ref().map(|n| n.context);
+    assert_eq!(ctx, Some(PlayContext::Playlist(0)), "play context is playlist");
+    println!("play context ✓");
+
+    // Remove from playlist with x.
+    press(&mut app, 'x');
+    assert_eq!(app.store.playlists[0].episodes.len(), 0, "removed from playlist");
+    println!("remove-from-playlist ✓");
+
+    // Queue removal: back out, Queue view, x removes one.
+    app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
+    press(&mut app, '4');
+    let before = app.store.queue.len();
+    press(&mut app, 'x');
+    assert_eq!(app.store.queue.len(), before - 1, "queue removal");
+    println!("queue removal ✓");
+
+    println!("\nUI SELFTEST PASS");
     Ok(())
 }
 

@@ -62,3 +62,11 @@ pub struct Chapter {
     pub start: f64,
     pub title: String,
 }
+
+/// A user-created, named collection of episodes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Playlist {
+    pub name: String,
+    #[serde(default)]
+    pub episodes: Vec<Episode>,
+}

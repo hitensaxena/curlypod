@@ -15,12 +15,19 @@ chapter navigation are rock solid.
   Philosophy, Spirituality, Technology, Science, Health, Business, History) plus
   free-text search across the whole Podcast Index.
 - **Library** — save/subscribe to shows; they persist across sessions.
+- **Playlists** — create named collections, add episodes (`P`), and play through
+  them with auto-advance from one episode to the next.
 - **Player** — play / pause, seek ±15/30s, previous / next **chapter**, variable
   speed (0.5–3×), mute.
 - **Resume last playback** — every episode remembers its position; press `r` to
   jump back into the last thing you were listening to.
 - **Queue** — line up episodes; auto-advances to the next when one ends.
-- **Offline** — download an episode and it plays from disk automatically.
+- **Downloads manager** — download episodes for offline (`d`), browse them in the
+  Downloads view, and delete to reclaim space (`x`). Downloaded episodes play
+  from disk automatically.
+- **Artwork** — podcast/episode cover art renders right in the details pane using
+  your terminal's image protocol (Kitty graphics on Ghostty/Kitty, iTerm2, or
+  Sixel — with a Unicode half-block fallback everywhere else).
 - **Played/unplayed tracking** — finished episodes are marked; toggle with `x`.
 
 ## Requirements
@@ -67,25 +74,31 @@ curlypod
 
 | Key | Action |
 |-----|--------|
-| `1` `2` `3` | Discover · Library · Queue |
-| `Tab` | cycle Discover topics |
+| `1`–`5` | Discover · Library · Playlists · Queue · Downloads |
+| `Tab` | cycle Discover topics (or views elsewhere) |
 | `/` | search podcasts |
 | `↑ ↓` / `j k` | move selection |
-| `Enter` | open podcast / play episode |
-| `Esc` | back from a podcast's episode list |
+| `Enter` | open podcast/playlist · play episode |
+| `Esc` | back from a drill-down |
 | `s` | save / unsubscribe a podcast |
 | `a` | add episode to queue |
+| `P` | add episode to a playlist (picker / create new) |
+| `c` | create a playlist (Playlists view) |
 | `d` | download episode for offline |
-| `x` | mark played / remove from queue |
+| `x` | delete / remove from list / mark played |
 | `r` | resume last played |
 | `Space` | play / pause |
 | `← →` / `h l` | seek −15s / +30s |
 | `[` `]` | previous / next chapter |
-| `n` `p` | next / previous in queue |
+| `n` `p` | next / previous in the current context (queue or playlist) |
 | `-` `=` | speed down / up |
 | `m` | mute |
 | `?` | help overlay |
 | `q` | quit |
+
+> **Tip:** `x` is context-sensitive — in Playlists it deletes the playlist, inside
+> a playlist it removes the episode, in Queue it removes from the queue, in
+> Downloads it deletes the file, and elsewhere it toggles played/unplayed.
 
 ## Where data lives
 

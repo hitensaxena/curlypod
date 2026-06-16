@@ -18,6 +18,8 @@ hex = "0.4"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 urlencoding = "2"
 futures-util = "0.3"
+ratatui-image = "8"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 
 [profile.release]
 opt-level = 2

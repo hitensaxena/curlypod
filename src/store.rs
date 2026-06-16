@@ -1,5 +1,5 @@
 use crate::config;
-use crate::models::{Episode, Podcast};
+use crate::models::{Episode, Playlist, Podcast};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -20,12 +20,19 @@ pub struct LastPlayed {
     pub position: f64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadEntry {
+    pub path: String,
+    pub episode: Episode,
+}
+
 /// All persisted state. Each field maps to one JSON file in the data dir.
 pub struct Store {
     pub subscriptions: Vec<Podcast>,
     pub queue: Vec<Episode>,
+    pub playlists: Vec<Playlist>,
     pub progress: HashMap<String, Progress>,
-    pub downloads: HashMap<String, String>,
+    pub downloads: HashMap<String, DownloadEntry>,
     pub last: Option<LastPlayed>,
     data_dir: PathBuf,
 }
@@ -46,6 +53,7 @@ impl Store {
         Store {
             subscriptions: parse(&data_dir, "subscriptions.json").unwrap_or_default(),
             queue: parse(&data_dir, "queue.json").unwrap_or_default(),
+            playlists: parse(&data_dir, "playlists.json").unwrap_or_default(),
             progress: parse(&data_dir, "progress.json").unwrap_or_default(),
             downloads: parse(&data_dir, "downloads.json").unwrap_or_default(),
             last: parse(&data_dir, "last.json"),
@@ -108,6 +116,86 @@ impl Store {
         self.save_queue();
     }
 
+    // ---- Playlists -----------------------------------------------------
+
+    pub fn save_playlists(&self) {
+        self.write("playlists.json", &self.playlists);
+    }
+
+    pub fn create_playlist(&mut self, name: &str) -> usize {
+        self.playlists.push(Playlist {
+            name: name.to_string(),
+            episodes: Vec::new(),
+        });
+        self.save_playlists();
+        self.playlists.len() - 1
+    }
+
+    pub fn delete_playlist(&mut self, idx: usize) {
+        if idx < self.playlists.len() {
+            self.playlists.remove(idx);
+            self.save_playlists();
+        }
+    }
+
+    /// Add an episode to a playlist (no duplicates). Returns true if added.
+    pub fn add_to_playlist(&mut self, idx: usize, ep: &Episode) -> bool {
+        let Some(pl) = self.playlists.get_mut(idx) else {
+            return false;
+        };
+        if pl.episodes.iter().any(|e| e.key() == ep.key()) {
+            return false;
+        }
+        pl.episodes.push(ep.clone());
+        self.save_playlists();
+        true
+    }
+
+    pub fn remove_from_playlist(&mut self, idx: usize, key: &str) {
+        if let Some(pl) = self.playlists.get_mut(idx) {
+            pl.episodes.retain(|e| e.key() != key);
+            self.save_playlists();
+        }
+    }
+
+    // ---- Downloads -----------------------------------------------------
+
+    pub fn add_download(&mut self, ep: &Episode, path: String) {
+        self.downloads.insert(
+            ep.key(),
+            DownloadEntry {
+                path,
+                episode: ep.clone(),
+            },
+        );
+        self.save_downloads();
+    }
+
+    /// Delete a downloaded file and forget it. Returns true if one existed.
+    pub fn delete_download(&mut self, key: &str) -> bool {
+        if let Some(entry) = self.downloads.remove(key) {
+            let _ = std::fs::remove_file(&entry.path);
+            self.save_downloads();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Downloaded episodes paired with their on-disk byte size, newest first.
+    pub fn downloaded_episodes(&self) -> Vec<(Episode, u64)> {
+        let mut out: Vec<(Episode, u64)> = self
+            .downloads
+            .values()
+            .map(|e| {
+                let size = std::fs::metadata(&e.path).map(|m| m.len()).unwrap_or(0);
+                (e.episode.clone(), size)
+            })
+            .collect();
+        out.sort_by(|a, b| b.0.date_published.cmp(&a.0.date_published));
+        out
+    }
+
     pub fn progress_for(&self, key: &str) -> Option<&Progress> {
         self.progress.get(key)
     }
@@ -142,7 +230,7 @@ impl Store {
     }
 
     pub fn download_path(&self, key: &str) -> Option<&String> {
-        self.downloads.get(key)
+        self.downloads.get(key).map(|e| &e.path)
     }
 }
 

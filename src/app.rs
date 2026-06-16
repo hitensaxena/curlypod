@@ -5,6 +5,8 @@ use crate::player::{PlayerCmd, PlayerEvent};
 use crate::store::{LastPlayed, Store};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use futures_util::StreamExt;
+use ratatui_image::picker::Picker;
+use ratatui_image::protocol::StatefulProtocol;
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc::UnboundedSender;
@@ -28,7 +30,43 @@ pub const TOPICS: &[(&str, &str, bool)] = &[
 pub enum View {
     Discover,
     Library,
+    Playlists,
     Queue,
+    Downloads,
+}
+
+pub const VIEW_ORDER: [View; 5] = [
+    View::Discover,
+    View::Library,
+    View::Playlists,
+    View::Queue,
+    View::Downloads,
+];
+
+/// What the episode pane is currently drilled into.
+#[derive(Debug, Clone)]
+pub enum Drill {
+    None,
+    Podcast(Podcast),
+    Playlist(usize),
+}
+
+/// Where the currently-playing episode came from — drives n/p and auto-advance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayContext {
+    None,
+    Queue,
+    Playlist(usize),
+}
+
+/// Centered overlay state.
+pub enum Modal {
+    None,
+    Help,
+    /// Pick a playlist to add this episode to (or create a new one).
+    PlaylistPicker(Episode),
+    /// Text-entry for a new playlist name; the optional episode is added on create.
+    NewPlaylist(Option<Episode>),
 }
 
 /// Messages from background tasks (network, player) into the main loop.
@@ -36,7 +74,8 @@ pub enum AppEvent {
     Player(PlayerEvent),
     SearchResults(Result<Vec<Podcast>, String>),
     Episodes(i64, Result<Vec<Episode>, String>),
-    Downloaded(String, Result<String, String>),
+    Downloaded(Episode, Result<String, String>),
+    Artwork(String, image::DynamicImage),
 }
 
 pub struct NowPlaying {
@@ -47,6 +86,7 @@ pub struct NowPlaying {
     pub speed: f64,
     pub muted: bool,
     pub chapters: Vec<Chapter>,
+    pub context: PlayContext,
 }
 
 impl NowPlaying {
@@ -57,6 +97,11 @@ impl NowPlaying {
             .rev()
             .find(|(_, c)| self.position + 0.5 >= c.start)
     }
+}
+
+struct Art {
+    url: String,
+    proto: StatefulProtocol,
 }
 
 pub struct App {
@@ -77,19 +122,31 @@ pub struct App {
     pub results_idx: usize,
     pub loading: bool,
 
-    // Detail (episode list for a podcast)
-    pub detail: Option<Podcast>,
-    pub episodes: Vec<Episode>,
+    // Drill-down (podcast or playlist episode list)
+    pub drill: Drill,
+    pub episodes: Vec<Episode>, // populated for Drill::Podcast
     pub episode_idx: usize,
 
     pub library_idx: usize,
     pub queue_idx: usize,
+    pub playlists_idx: usize,
+    pub downloads_idx: usize,
 
     pub np: Option<NowPlaying>,
-    pub show_help: bool,
+
+    pub modal: Modal,
+    pub modal_idx: usize,
+    pub text_input: String,
 
     pub should_quit: bool,
     autosave_tick: u8,
+
+    // Artwork
+    picker: Option<Picker>,
+    art: Option<Art>,
+    art_loading: Option<String>,
+    last_art_url: String,
+    art_settle: u8,
 }
 
 impl App {
@@ -97,6 +154,7 @@ impl App {
         cfg: &Config,
         tx: UnboundedSender<AppEvent>,
         player_tx: UnboundedSender<PlayerCmd>,
+        picker: Option<Picker>,
     ) -> Self {
         let has_keys = cfg.has_keys();
         let api = if has_keys {
@@ -110,7 +168,9 @@ impl App {
         let store = Store::load();
         let status = match &store.last {
             Some(l) if has_keys => format!("Resume “{}” — press r", truncate(&l.episode.title, 40)),
-            _ if !has_keys => "No API key set — see README, then restart. Library & playback still work.".into(),
+            _ if !has_keys => {
+                "No API key set — see README, then restart. Library & playback still work.".into()
+            }
             _ => "Press / to search, Tab to browse topics, ? for help".into(),
         };
 
@@ -128,15 +188,24 @@ impl App {
             results: Vec::new(),
             results_idx: 0,
             loading: false,
-            detail: None,
+            drill: Drill::None,
             episodes: Vec::new(),
             episode_idx: 0,
             library_idx: 0,
             queue_idx: 0,
+            playlists_idx: 0,
+            downloads_idx: 0,
             np: None,
-            show_help: false,
+            modal: Modal::None,
+            modal_idx: 0,
+            text_input: String::new(),
             should_quit: false,
             autosave_tick: 0,
+            picker,
+            art: None,
+            art_loading: None,
+            last_art_url: String::new(),
+            art_settle: 0,
         };
         if has_keys {
             app.load_topic(0);
@@ -149,6 +218,24 @@ impl App {
     fn set_status(&mut self, msg: impl Into<String>) {
         self.status = msg.into();
         self.status_ttl = 16; // ~4s at 250ms ticks
+    }
+
+    pub fn drilled(&self) -> bool {
+        !matches!(self.drill, Drill::None)
+    }
+
+    /// Episodes currently shown in the list pane while drilled in.
+    pub fn shown_episodes(&self) -> &[Episode] {
+        match &self.drill {
+            Drill::Podcast(_) => &self.episodes,
+            Drill::Playlist(i) => self
+                .store
+                .playlists
+                .get(*i)
+                .map(|p| p.episodes.as_slice())
+                .unwrap_or(&[]),
+            Drill::None => &[],
+        }
     }
 
     // ---- Background task launchers -------------------------------------
@@ -189,7 +276,7 @@ impl App {
     }
 
     fn open_detail(&mut self, pod: Podcast) {
-        self.detail = Some(pod.clone());
+        self.drill = Drill::Podcast(pod.clone());
         self.episodes.clear();
         self.episode_idx = 0;
         if let Some(api) = self.api.clone() {
@@ -206,6 +293,13 @@ impl App {
         }
     }
 
+    fn open_playlist(&mut self, idx: usize) {
+        if idx < self.store.playlists.len() {
+            self.drill = Drill::Playlist(idx);
+            self.episode_idx = 0;
+        }
+    }
+
     fn download(&mut self, ep: &Episode) {
         let key = ep.key();
         if self.store.download_path(&key).is_some() {
@@ -215,6 +309,9 @@ impl App {
         let dir = self.store.downloads_dir();
         let url = ep.enclosure_url.clone();
         let ext = url
+            .split('?')
+            .next()
+            .unwrap_or("")
             .rsplit('.')
             .next()
             .filter(|e| e.len() <= 4 && e.chars().all(|c| c.is_ascii_alphanumeric()))
@@ -222,29 +319,106 @@ impl App {
             .to_string();
         let file = dir.join(format!("{}.{}", sanitize(&key), ext));
         let tx = self.tx.clone();
+        let ep_clone = ep.clone();
         self.set_status(format!("Downloading “{}”…", truncate(&ep.title, 36)));
         tokio::spawn(async move {
             let res = download_file(&url, &file).await;
             let _ = tx.send(AppEvent::Downloaded(
-                key,
+                ep_clone,
                 res.map(|_| file.to_string_lossy().into_owned())
                     .map_err(|e| e.to_string()),
             ));
         });
     }
 
+    // ---- Artwork -------------------------------------------------------
+
+    fn request_art(&mut self, url: &str) {
+        if url.is_empty() || self.picker.is_none() {
+            return;
+        }
+        if self.art.as_ref().map(|a| a.url.as_str()) == Some(url) {
+            return;
+        }
+        if self.art_loading.as_deref() == Some(url) {
+            return;
+        }
+        self.art_loading = Some(url.to_string());
+        let tx = self.tx.clone();
+        let url_owned = url.to_string();
+        tokio::spawn(async move {
+            if let Ok(img) = fetch_image(&url_owned).await {
+                let _ = tx.send(AppEvent::Artwork(url_owned, img));
+            }
+        });
+    }
+
+    /// Image URL for whatever is currently selected (episode or podcast).
+    fn current_image_url(&self) -> String {
+        if self.drilled() {
+            if let Some(ep) = self.shown_episodes().get(self.episode_idx) {
+                if !ep.image.is_empty() {
+                    return ep.image.clone();
+                }
+            }
+            if let Drill::Podcast(p) = &self.drill {
+                return p.image.clone();
+            }
+            return String::new();
+        }
+        match self.view {
+            View::Discover => self
+                .results
+                .get(self.results_idx)
+                .map(|p| p.image.clone())
+                .unwrap_or_default(),
+            View::Library => self
+                .store
+                .subscriptions
+                .get(self.library_idx)
+                .map(|p| p.image.clone())
+                .unwrap_or_default(),
+            View::Queue => self
+                .store
+                .queue
+                .get(self.queue_idx)
+                .map(|e| e.image.clone())
+                .unwrap_or_default(),
+            View::Downloads => self
+                .store
+                .downloaded_episodes()
+                .get(self.downloads_idx)
+                .map(|(e, _)| e.image.clone())
+                .unwrap_or_default(),
+            View::Playlists => String::new(),
+        }
+    }
+
+    /// Whether artwork for the current selection is loaded and ready.
+    pub fn has_art(&self) -> bool {
+        let want = self.current_image_url();
+        !want.is_empty() && self.art.as_ref().map(|a| a.url.as_str()) == Some(want.as_str())
+    }
+
+    /// The artwork protocol to render this frame, if ready for the selection.
+    pub fn art_protocol(&mut self) -> Option<&mut StatefulProtocol> {
+        let want = self.current_image_url();
+        match &mut self.art {
+            Some(a) if a.url == want && !want.is_empty() => Some(&mut a.proto),
+            _ => None,
+        }
+    }
+
     // ---- Playback ------------------------------------------------------
 
-    fn play_episode(&mut self, ep: Episode) {
+    fn play_episode(&mut self, ep: Episode, context: PlayContext) {
         let key = ep.key();
-        // Resume from saved position when partway through and not finished.
         let mut start = 0.0;
         if let Some(p) = self.store.progress_for(&key) {
             if !p.finished && p.position > 30.0 {
                 start = p.position;
             }
         }
-        // Prefer a local download if present.
         let source = self
             .store
             .download_path(&key)
@@ -278,48 +452,94 @@ impl App {
             speed: 1.0,
             muted: false,
             chapters: Vec::new(),
+            context,
         });
     }
 
-    fn play_from_queue(&mut self, delta: i64) {
-        if self.store.queue.is_empty() {
-            self.set_status("Queue is empty.");
+    /// Episodes of the active play context, for n/p and auto-advance.
+    fn context_list(&self, ctx: PlayContext) -> Vec<Episode> {
+        match ctx {
+            PlayContext::Queue => self.store.queue.clone(),
+            PlayContext::Playlist(i) => self
+                .store
+                .playlists
+                .get(i)
+                .map(|p| p.episodes.clone())
+                .unwrap_or_default(),
+            PlayContext::None => self.store.queue.clone(),
+        }
+    }
+
+    fn play_step(&mut self, delta: i64) {
+        let ctx = self.np.as_ref().map(|n| n.context).unwrap_or(PlayContext::Queue);
+        let ctx = if matches!(ctx, PlayContext::None) {
+            PlayContext::Queue
+        } else {
+            ctx
+        };
+        let list = self.context_list(ctx);
+        if list.is_empty() {
+            self.set_status("Nothing to skip to.");
             return;
         }
         let cur_key = self.np.as_ref().map(|n| n.episode.key());
         let cur_idx = cur_key
             .as_ref()
-            .and_then(|k| self.store.queue.iter().position(|e| &e.key() == k));
+            .and_then(|k| list.iter().position(|e| &e.key() == k));
         let target = match cur_idx {
             Some(i) => i as i64 + delta,
             None => {
                 if delta > 0 {
                     0
                 } else {
-                    self.store.queue.len() as i64 - 1
+                    list.len() as i64 - 1
                 }
             }
         };
-        if target < 0 || target as usize >= self.store.queue.len() {
-            self.set_status("End of queue.");
+        if target < 0 || target as usize >= list.len() {
+            self.set_status("End of list.");
             return;
         }
-        let ep = self.store.queue[target as usize].clone();
-        self.play_episode(ep);
+        let ep = list[target as usize].clone();
+        self.play_episode(ep, ctx);
     }
 
     fn advance_after_end(&mut self) {
-        if let Some(np) = &self.np {
-            let key = np.episode.key();
-            self.store.mark_finished(&key);
-            self.store.dequeue_key(&key);
-        }
-        if !self.store.queue.is_empty() {
-            let ep = self.store.queue[0].clone();
-            self.play_episode(ep);
-        } else {
-            self.np = None;
-            self.set_status("Finished. Queue is empty.");
+        let Some(np) = &self.np else { return };
+        let ctx = np.context;
+        let key = np.episode.key();
+        self.store.mark_finished(&key);
+
+        match ctx {
+            PlayContext::Queue | PlayContext::None => {
+                self.store.dequeue_key(&key);
+                if let Some(ep) = self.store.queue.first().cloned() {
+                    self.play_episode(ep, PlayContext::Queue);
+                } else {
+                    self.np = None;
+                    self.set_status("Finished. Queue is empty.");
+                }
+            }
+            PlayContext::Playlist(i) => {
+                let list = self
+                    .store
+                    .playlists
+                    .get(i)
+                    .map(|p| p.episodes.clone())
+                    .unwrap_or_default();
+                let next = list
+                    .iter()
+                    .position(|e| e.key() == key)
+                    .map(|p| p + 1)
+                    .filter(|p| *p < list.len());
+                if let Some(n) = next {
+                    let ep = list[n].clone();
+                    self.play_episode(ep, PlayContext::Playlist(i));
+                } else {
+                    self.np = None;
+                    self.set_status("Reached end of playlist.");
+                }
+            }
         }
     }
 
@@ -354,8 +574,8 @@ impl App {
             }
             AppEvent::Episodes(id, res) => {
                 self.loading = false;
-                if self.detail.as_ref().map(|p| p.id) != Some(id) {
-                    return; // user navigated away
+                if !matches!(&self.drill, Drill::Podcast(p) if p.id == id) {
+                    return;
                 }
                 match res {
                     Ok(eps) => {
@@ -367,14 +587,20 @@ impl App {
                     Err(e) => self.set_status(format!("Error: {e}")),
                 }
             }
-            AppEvent::Downloaded(key, res) => match res {
+            AppEvent::Downloaded(ep, res) => match res {
                 Ok(path) => {
-                    self.store.downloads.insert(key, path);
-                    self.store.save_downloads();
-                    self.set_status("Download complete.");
+                    self.store.add_download(&ep, path);
+                    self.set_status(format!("Downloaded “{}”", truncate(&ep.title, 32)));
                 }
                 Err(e) => self.set_status(format!("Download failed: {e}")),
             },
+            AppEvent::Artwork(url, img) => {
+                self.art_loading = None;
+                if let Some(picker) = &self.picker {
+                    let proto = picker.new_resize_protocol(img);
+                    self.art = Some(Art { url, proto });
+                }
+            }
         }
     }
 
@@ -401,6 +627,20 @@ impl App {
                 self.status = self.idle_status();
             }
         }
+
+        // Debounced artwork loading: only fetch once a selection settles.
+        let url = self.current_image_url();
+        if url != self.last_art_url {
+            self.last_art_url = url;
+            self.art_settle = 2;
+        } else if self.art_settle > 0 {
+            self.art_settle -= 1;
+            if self.art_settle == 0 {
+                let u = self.last_art_url.clone();
+                self.request_art(&u);
+            }
+        }
+
         // Persist progress roughly every ~2.5s while playing.
         self.autosave_tick = self.autosave_tick.wrapping_add(1);
         if self.autosave_tick % 10 == 0 {
@@ -414,10 +654,15 @@ impl App {
     }
 
     fn idle_status(&self) -> String {
+        if self.drilled() {
+            return "Enter play · a queue · P playlist · d download · Esc back".into();
+        }
         match self.view {
             View::Discover => "/ search · Tab topics · Enter open · s save".into(),
-            View::Library => "Enter open · s unsubscribe · Space play".into(),
+            View::Library => "Enter open · s unsubscribe".into(),
+            View::Playlists => "Enter open · c new · x delete".into(),
             View::Queue => "Enter play · x remove · n/p next/prev".into(),
+            View::Downloads => "Enter play offline · x delete · P playlist".into(),
         }
     }
 
@@ -425,13 +670,12 @@ impl App {
 
     /// Returns true when the app should quit.
     pub fn on_key(&mut self, key: KeyEvent) -> bool {
-        // Global quit.
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             self.before_quit();
             return true;
         }
-        if self.show_help {
-            self.show_help = false;
+        if !matches!(self.modal, Modal::None) {
+            self.handle_modal_key(key);
             return false;
         }
         if self.searching {
@@ -444,16 +688,16 @@ impl App {
                 self.before_quit();
                 return true;
             }
-            KeyCode::Char('?') => self.show_help = true,
+            KeyCode::Char('?') => self.modal = Modal::Help,
 
-            // View switching.
-            KeyCode::Char('1') => self.view = View::Discover,
-            KeyCode::Char('2') => self.view = View::Library,
-            KeyCode::Char('3') => self.view = View::Queue,
+            KeyCode::Char('1') => self.switch_view(View::Discover),
+            KeyCode::Char('2') => self.switch_view(View::Library),
+            KeyCode::Char('3') => self.switch_view(View::Playlists),
+            KeyCode::Char('4') => self.switch_view(View::Queue),
+            KeyCode::Char('5') => self.switch_view(View::Downloads),
 
-            // Discover topic cycling.
             KeyCode::Tab => {
-                if self.view == View::Discover && self.detail.is_none() && self.api.is_some() {
+                if self.view == View::Discover && !self.drilled() && self.api.is_some() {
                     let idx = (self.topic_idx + 1) % TOPICS.len();
                     self.load_topic(idx);
                 } else {
@@ -461,38 +705,44 @@ impl App {
                 }
             }
             KeyCode::BackTab => {
-                if self.view == View::Discover && self.detail.is_none() && self.api.is_some() {
+                if self.view == View::Discover && !self.drilled() && self.api.is_some() {
                     let idx = (self.topic_idx + TOPICS.len() - 1) % TOPICS.len();
                     self.load_topic(idx);
+                } else {
+                    self.cycle_view(-1);
                 }
             }
             KeyCode::Char('/') => {
                 self.searching = true;
                 self.search_input.clear();
-                self.view = View::Discover;
-                self.detail = None;
+                self.switch_view(View::Discover);
+                self.drill = Drill::None;
             }
 
-            // List navigation.
             KeyCode::Down | KeyCode::Char('j') => self.move_selection(1),
             KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1),
 
             KeyCode::Enter => self.activate_selection(),
             KeyCode::Esc => {
-                if self.detail.is_some() {
-                    self.detail = None;
+                if self.drilled() {
+                    self.drill = Drill::None;
                     self.episodes.clear();
                 }
             }
 
-            // Subscribe / queue / download.
             KeyCode::Char('s') => self.toggle_subscribe_selected(),
             KeyCode::Char('a') => self.enqueue_selected(),
             KeyCode::Char('d') => self.download_selected(),
-            KeyCode::Char('x') => self.remove_or_toggle_selected(),
+            KeyCode::Char('P') => self.open_playlist_picker(),
+            KeyCode::Char('c') => {
+                if self.view == View::Playlists && !self.drilled() {
+                    self.modal = Modal::NewPlaylist(None);
+                    self.text_input.clear();
+                }
+            }
+            KeyCode::Char('x') => self.delete_or_toggle_selected(),
             KeyCode::Char('r') => self.resume_last(),
 
-            // Playback controls.
             KeyCode::Char(' ') => {
                 if self.np.is_some() {
                     let _ = self.player_tx.send(PlayerCmd::TogglePause);
@@ -504,8 +754,8 @@ impl App {
             KeyCode::Right | KeyCode::Char('l') => self.seek(30.0),
             KeyCode::Char('[') => self.prev_chapter(),
             KeyCode::Char(']') => self.next_chapter(),
-            KeyCode::Char('n') => self.play_from_queue(1),
-            KeyCode::Char('p') => self.play_from_queue(-1),
+            KeyCode::Char('n') => self.play_step(1),
+            KeyCode::Char('p') => self.play_step(-1),
             KeyCode::Char('-') => self.change_speed(-0.1),
             KeyCode::Char('=') | KeyCode::Char('+') => self.change_speed(0.1),
             KeyCode::Char('m') => {
@@ -535,11 +785,78 @@ impl App {
         }
     }
 
+    fn handle_modal_key(&mut self, key: KeyEvent) {
+        match &self.modal {
+            Modal::Help => {
+                self.modal = Modal::None;
+            }
+            Modal::PlaylistPicker(ep) => {
+                let ep = ep.clone();
+                let n = self.store.playlists.len();
+                match key.code {
+                    KeyCode::Esc => self.modal = Modal::None,
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        self.modal_idx = (self.modal_idx + 1).min(n); // n == "New playlist" row
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        self.modal_idx = self.modal_idx.saturating_sub(1);
+                    }
+                    KeyCode::Enter => {
+                        if self.modal_idx == n {
+                            // "New playlist…"
+                            self.modal = Modal::NewPlaylist(Some(ep));
+                            self.text_input.clear();
+                        } else {
+                            let added = self.store.add_to_playlist(self.modal_idx, &ep);
+                            let name = self.store.playlists[self.modal_idx].name.clone();
+                            self.set_status(if added {
+                                format!("Added to “{name}”")
+                            } else {
+                                format!("Already in “{name}”")
+                            });
+                            self.modal = Modal::None;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Modal::NewPlaylist(ep) => {
+                let ep = ep.clone();
+                match key.code {
+                    KeyCode::Esc => self.modal = Modal::None,
+                    KeyCode::Backspace => {
+                        self.text_input.pop();
+                    }
+                    KeyCode::Char(c) => self.text_input.push(c),
+                    KeyCode::Enter => {
+                        let name = self.text_input.trim().to_string();
+                        if !name.is_empty() {
+                            let idx = self.store.create_playlist(&name);
+                            if let Some(ep) = ep {
+                                self.store.add_to_playlist(idx, &ep);
+                                self.set_status(format!("Created “{name}” and added episode"));
+                            } else {
+                                self.set_status(format!("Created playlist “{name}”"));
+                            }
+                        }
+                        self.modal = Modal::None;
+                    }
+                    _ => {}
+                }
+            }
+            Modal::None => {}
+        }
+    }
+
+    fn switch_view(&mut self, v: View) {
+        self.view = v;
+        self.drill = Drill::None;
+    }
+
     fn cycle_view(&mut self, delta: i64) {
-        let order = [View::Discover, View::Library, View::Queue];
-        let cur = order.iter().position(|v| *v == self.view).unwrap_or(0) as i64;
-        let next = (cur + delta).rem_euclid(order.len() as i64) as usize;
-        self.view = order[next];
+        let cur = VIEW_ORDER.iter().position(|v| *v == self.view).unwrap_or(0) as i64;
+        let next = (cur + delta).rem_euclid(VIEW_ORDER.len() as i64) as usize;
+        self.switch_view(VIEW_ORDER[next]);
     }
 
     fn move_selection(&mut self, delta: i64) {
@@ -551,34 +868,41 @@ impl App {
         self.set_active_idx(new);
     }
 
-    /// (selected index, list length) of whatever list currently has focus.
     fn active_list(&self) -> (usize, usize) {
-        if self.detail.is_some() {
-            return (self.episode_idx, self.episodes.len());
+        if self.drilled() {
+            return (self.episode_idx, self.shown_episodes().len());
         }
         match self.view {
             View::Discover => (self.results_idx, self.results.len()),
             View::Library => (self.library_idx, self.store.subscriptions.len()),
+            View::Playlists => (self.playlists_idx, self.store.playlists.len()),
             View::Queue => (self.queue_idx, self.store.queue.len()),
+            View::Downloads => (self.downloads_idx, self.store.downloads.len()),
         }
     }
 
     fn set_active_idx(&mut self, v: usize) {
-        if self.detail.is_some() {
+        if self.drilled() {
             self.episode_idx = v;
-        } else {
-            match self.view {
-                View::Discover => self.results_idx = v,
-                View::Library => self.library_idx = v,
-                View::Queue => self.queue_idx = v,
-            }
+            return;
+        }
+        match self.view {
+            View::Discover => self.results_idx = v,
+            View::Library => self.library_idx = v,
+            View::Playlists => self.playlists_idx = v,
+            View::Queue => self.queue_idx = v,
+            View::Downloads => self.downloads_idx = v,
         }
     }
 
     fn activate_selection(&mut self) {
-        if self.detail.is_some() {
-            if let Some(ep) = self.episodes.get(self.episode_idx).cloned() {
-                self.play_episode(ep);
+        if self.drilled() {
+            let ctx = match &self.drill {
+                Drill::Playlist(i) => PlayContext::Playlist(*i),
+                _ => PlayContext::None,
+            };
+            if let Some(ep) = self.shown_episodes().get(self.episode_idx).cloned() {
+                self.play_episode(ep, ctx);
             }
             return;
         }
@@ -593,33 +917,48 @@ impl App {
                     self.open_detail(p);
                 }
             }
+            View::Playlists => {
+                if self.playlists_idx < self.store.playlists.len() {
+                    self.open_playlist(self.playlists_idx);
+                }
+            }
             View::Queue => {
                 if let Some(ep) = self.store.queue.get(self.queue_idx).cloned() {
-                    self.play_episode(ep);
+                    self.play_episode(ep, PlayContext::Queue);
+                }
+            }
+            View::Downloads => {
+                if let Some((ep, _)) = self.store.downloaded_episodes().get(self.downloads_idx).cloned() {
+                    self.play_episode(ep, PlayContext::None);
                 }
             }
         }
     }
 
     fn selected_podcast(&self) -> Option<Podcast> {
-        if let Some(p) = &self.detail {
+        if let Drill::Podcast(p) = &self.drill {
             return Some(p.clone());
         }
         match self.view {
             View::Discover => self.results.get(self.results_idx).cloned(),
             View::Library => self.store.subscriptions.get(self.library_idx).cloned(),
-            View::Queue => None,
+            _ => None,
         }
     }
 
     fn selected_episode(&self) -> Option<Episode> {
-        if self.detail.is_some() {
-            return self.episodes.get(self.episode_idx).cloned();
+        if self.drilled() {
+            return self.shown_episodes().get(self.episode_idx).cloned();
         }
-        if self.view == View::Queue {
-            return self.store.queue.get(self.queue_idx).cloned();
+        match self.view {
+            View::Queue => self.store.queue.get(self.queue_idx).cloned(),
+            View::Downloads => self
+                .store
+                .downloaded_episodes()
+                .get(self.downloads_idx)
+                .map(|(e, _)| e.clone()),
+            _ => None,
         }
-        None
     }
 
     fn toggle_subscribe_selected(&mut self) {
@@ -638,7 +977,7 @@ impl App {
             self.store.enqueue(&ep);
             self.set_status(format!("Queued “{}”", truncate(&ep.title, 36)));
         } else {
-            self.set_status("Open a podcast and select an episode to queue.");
+            self.set_status("Select an episode to queue.");
         }
     }
 
@@ -650,14 +989,59 @@ impl App {
         }
     }
 
-    fn remove_or_toggle_selected(&mut self) {
-        if self.view == View::Queue && self.detail.is_none() {
+    fn open_playlist_picker(&mut self) {
+        if let Some(ep) = self.selected_episode() {
+            self.modal = Modal::PlaylistPicker(ep);
+            self.modal_idx = 0;
+        } else {
+            self.set_status("Select an episode first.");
+        }
+    }
+
+    fn delete_or_toggle_selected(&mut self) {
+        // Playlists top-level: delete the playlist.
+        if self.view == View::Playlists && !self.drilled() {
+            if self.playlists_idx < self.store.playlists.len() {
+                let name = self.store.playlists[self.playlists_idx].name.clone();
+                self.store.delete_playlist(self.playlists_idx);
+                self.playlists_idx = self
+                    .playlists_idx
+                    .min(self.store.playlists.len().saturating_sub(1));
+                self.set_status(format!("Deleted playlist “{name}”"));
+            }
+            return;
+        }
+        // Inside a playlist: remove this episode from it.
+        if let Drill::Playlist(i) = self.drill {
+            if let Some(ep) = self.shown_episodes().get(self.episode_idx).cloned() {
+                self.store.remove_from_playlist(i, &ep.key());
+                self.episode_idx = self
+                    .episode_idx
+                    .min(self.shown_episodes().len().saturating_sub(1));
+                self.set_status("Removed from playlist.");
+            }
+            return;
+        }
+        // Queue: remove from queue.
+        if self.view == View::Queue && !self.drilled() {
             if let Some(ep) = self.store.queue.get(self.queue_idx).cloned() {
                 self.store.dequeue_key(&ep.key());
                 self.queue_idx = self.queue_idx.min(self.store.queue.len().saturating_sub(1));
                 self.set_status("Removed from queue.");
             }
-        } else if let Some(ep) = self.selected_episode() {
+            return;
+        }
+        // Downloads: delete the file.
+        if self.view == View::Downloads && !self.drilled() {
+            if let Some((ep, _)) = self.store.downloaded_episodes().get(self.downloads_idx).cloned() {
+                self.store.delete_download(&ep.key());
+                self.downloads_idx = self.downloads_idx.min(self.store.downloads.len().saturating_sub(1));
+                self.set_status("Deleted download.");
+            }
+            return;
+        }
+        // Otherwise: toggle played/unplayed.
+        if let Some(ep) = self.selected_episode() {
             self.store.toggle_finished(&ep.key());
             self.set_status("Toggled played/unplayed.");
         }
@@ -665,7 +1049,7 @@ impl App {
 
     fn resume_last(&mut self) {
         if let Some(last) = self.store.last.clone() {
-            self.play_episode(last.episode);
+            self.play_episode(last.episode, PlayContext::None);
         } else {
             self.set_status("Nothing to resume yet.");
         }
@@ -731,6 +1115,12 @@ async fn download_file(url: &str, path: &std::path::Path) -> anyhow::Result<()> 
     Ok(())
 }
 
+async fn fetch_image(url: &str) -> anyhow::Result<image::DynamicImage> {
+    let bytes = reqwest::get(url).await?.error_for_status()?.bytes().await?;
+    let img = image::load_from_memory(&bytes)?;
+    Ok(img)
+}
+
 pub fn truncate(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         s.to_string()
@@ -753,6 +1143,19 @@ pub fn fmt_time(secs: f64) -> String {
         format!("{h}:{m:02}:{s:02}")
     } else {
         format!("{m}:{s:02}")
+    }
+}
+
+pub fn fmt_size(bytes: u64) -> String {
+    const MB: f64 = 1_048_576.0;
+    if bytes == 0 {
+        return "—".into();
+    }
+    let mb = bytes as f64 / MB;
+    if mb >= 1024.0 {
+        format!("{:.1} GB", mb / 1024.0)
+    } else {
+        format!("{mb:.0} MB")
     }
 }
 
